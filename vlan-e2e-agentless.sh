@@ -1997,8 +1997,8 @@ transit = ipaddress.ip_network(sys.argv[2], strict=True)
 override_one, override_two = sys.argv[3:]
 if not isinstance(parent, ipaddress.IPv4Network) or not isinstance(transit, ipaddress.IPv4Network):
     raise SystemExit("AgentlessNet E2E requires IPv4 VirtualNetwork and transit CIDRs")
-if not transit.subnet_of(parent):
-    raise SystemExit("saved AgentlessNet transit CIDR is outside the requested VirtualNetwork")
+if transit.overlaps(parent):
+    raise SystemExit("saved AgentlessNet transit CIDR overlaps the requested VirtualNetwork")
 
 def validate(value, label):
     network = ipaddress.ip_network(value, strict=True)
@@ -2054,8 +2054,8 @@ if not isinstance(parent, ipaddress.IPv4Network) or any(
     not isinstance(value, ipaddress.IPv4Network) for value in transits
 ):
     raise SystemExit("NATGateway VLAN lab requires IPv4 parent and transit networks")
-if any(not value.subnet_of(parent) for value in transits):
-    raise SystemExit("Both VirtualNetwork transit ranges must be inside the shared test CIDR")
+if any(value.overlaps(parent) for value in transits):
+    raise SystemExit("Both VirtualNetwork transit ranges must be outside the shared test CIDR")
 
 def validate(value: str, label: str):
     network = ipaddress.ip_network(value, strict=True)
