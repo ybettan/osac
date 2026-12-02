@@ -236,10 +236,24 @@ and OSAC-7849 make the profile deployable. */}}
   "address_plan" (dict "overlay" $plan.overlay "fabric" $plan.fabric "lb_vip" $plan.lbVip)
   "address_plan_explicit" $plan.explicit
   "services" (include "osac.networking.enabledServices" . | fromJson)
-  "excluded_ipv4_cidrs" ($networking.excludedIpv4Cidrs | default list)
+  "excluded_ipv4_cidrs" (include "osac.networking.effectiveExclusions" . | fromJsonArray)
   "provisioning_enabled" $networking.provisioningEnabled
 -}}
 {{- toJson $input -}}
+{{- end -}}
+
+{{/*
+Effective IPv4 exclusions: global.networking.excludedIpv4Cidrs plus, when
+AgentlessNet is the Fabric Manager, its transit pool.
+*/}}
+{{- define "osac.networking.effectiveExclusions" -}}
+{{- $networking := .Values.global.networking -}}
+{{- $excluded := $networking.excludedIpv4Cidrs | default list -}}
+{{- $agentless := $networking.agentlessNet | default dict -}}
+{{- if and (eq ($networking.fabricManager | default "") "agentless_net") $agentless.transitPoolCidr -}}
+{{- $excluded = append $excluded $agentless.transitPoolCidr -}}
+{{- end -}}
+{{- toJson ($excluded | uniq) -}}
 {{- end -}}
 
 {{/*
