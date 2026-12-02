@@ -2469,7 +2469,9 @@ PY
 tenant_exists() {
     local tenant_list
     tenant_list="$("$CLI_BIN" --config "$CLI_CONFIG_DIR" get tenants)" || return 1
-    awk -v tenant="$OSAC_TENANT" 'NR > 1 && $NF == tenant { found=1 } END { exit !found }' \
+    # The CLI's column layout is not part of its contract; match the name in
+    # any column so a layout change cannot make an existing tenant look absent.
+    awk -v tenant="$OSAC_TENANT" 'NR > 1 { for (i = 1; i <= NF; i++) if ($i == tenant) found = 1 } END { exit !found }' \
         <<<"$tenant_list"
 }
 
