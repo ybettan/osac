@@ -4805,7 +4805,7 @@ class StateStore:
                         # ring costs one set lookup per slot and never reports a
                         # false exhaustion while a free slot remains.
                         transit_network = None
-                        for offset in range(probe_limit):
+                        for offset in range(slot_count):
                             slot = (seed + offset) % slot_count
                             address = int(transit_pool.network_address) + (slot * 2)
                             if address in occupied_starts:
