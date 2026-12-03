@@ -285,6 +285,10 @@ bmaas_create_inputs() {
     [[ -n "$BMAAS_INSTANCE_TYPE_ID" ]] \
         || die "Could not parse the instance type identifier from: ${output}"
     bmaas_journal_write || die "Could not record the test-owned instance type"
+    # Instance types get a per-type quota dimension, and a dimension with no
+    # default has limit 0, so the run-scoped type needs its own default.
+    seed_quota_defaults "bare_metal.instances.${BMAAS_INSTANCE_TYPE_NAME}" \
+        || die "Could not seed the quota default for ${BMAAS_INSTANCE_TYPE_NAME}"
 
     key_dir="${TEMP_DIR}/${BMAAS_PREFIX}-key"
     mkdir -m 0700 "$key_dir" || die "Could not create the BMaaS SSH key directory"
