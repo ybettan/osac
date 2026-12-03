@@ -2467,12 +2467,117 @@ PY
 }
 
 tenant_exists() {
-    local tenant_list
-    tenant_list="$("$CLI_BIN" --config "$CLI_CONFIG_DIR" get tenants)" || return 1
-    # The CLI's column layout is not part of its contract; match the name in
-    # any column so a layout change cannot make an existing tenant look absent.
-    awk -v tenant="$OSAC_TENANT" 'NR > 1 { for (i = 1; i <= NF; i++) if ($i == tenant) found = 1 } END { exit !found }' \
-        <<<"$tenant_list"
+    # Ask the private API instead of parsing the CLI's tenant table: the table
+    # layout is not a contract and it only lists tenants the CLI login can see,
+    # which is not necessarily the tenant this run targets.
+    private_api_call osac.private.v1.Tenants/Get \
+        "$(jq -cn --arg id "$OSAC_TENANT" '{id: $id}')" >/dev/null 2>&1
+}
+
+# Run one private API call through a temporary port-forward. The caller passes
+# the fully qualified method and its JSON request; the response goes to stdout.
+private_api_call() {
+    (
+        set -euo pipefail
+        local service="$1" request="$2"
+        local local_port port_forward_log port_forward_pid="" admin_token
+        local attempt
+
+        local_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" \
+            || return 1
+        port_forward_log="${TEMP_DIR}/private-api-port-forward.log"
+        cleanup_private_api_port_forward() {
+            if [[ -n "$port_forward_pid" ]]; then
+                kill "$port_forward_pid" >/dev/null 2>&1 || true
+                wait "$port_forward_pid" 2>/dev/null || true
+                port_forward_pid=""
+            fi
+        }
+        trap cleanup_private_api_port_forward EXIT
+
+        oc port-forward --address 127.0.0.1 service/fulfillment-internal-api \
+            "${local_port}:8001" -n "$OSAC_NAMESPACE" >"$port_forward_log" 2>&1 &
+        port_forward_pid=$!
+        for ((attempt = 1; attempt <= 30; attempt++)); do
+            grep -Fq "Forwarding from 127.0.0.1:${local_port}" "$port_forward_log" && break
+            kill -0 "$port_forward_pid" 2>/dev/null || return 1
+            sleep 1
+        done
+        grep -Fq "Forwarding from 127.0.0.1:${local_port}" "$port_forward_log" || return 1
+
+        admin_token="$(oc create token admin -n "$OSAC_NAMESPACE" --duration=10m)" || return 1
+        grpcurl -insecure -connect-timeout 5 -max-time 30 -format json -format-error \
+            -H "authorization: Bearer ${admin_token}" -d "$request" \
+            "127.0.0.1:${local_port}" "$service"
+        unset admin_token
+    )
+}
+
+# The DNS-1123 name the private API expects for a quota default of a dimension.
+quota_default_name() {
+    python3 -c 'import re, sys
+dimension = sys.argv[1].lower()
+base = re.sub(r"[^a-z0-9]+", "-", dimension).strip("-")[:54].rstrip("-")
+print(f"limit-{base}" if base else "limit")' "$1"
+}
+
+# Quota is enforced in the request path, so a dimension with no default has
+# limit 0 and every create is refused. Give the dimensions the shell suites use
+# generous defaults; the pytest suites do the same in their session fixture.
+seed_quota_defaults() {
+    (
+        set -euo pipefail
+        local value="${OSAC_E2E_QUOTA_DEFAULT:-10000}"
+        local local_port port_forward_log port_forward_pid="" admin_token
+        local attempt dimension name existing_id
+
+        (($# > 0)) || return 0
+        local_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" \
+            || return 1
+        port_forward_log="${TEMP_DIR}/quota-defaults-port-forward.log"
+        cleanup_quota_port_forward() {
+            if [[ -n "$port_forward_pid" ]]; then
+                kill "$port_forward_pid" >/dev/null 2>&1 || true
+                wait "$port_forward_pid" 2>/dev/null || true
+                port_forward_pid=""
+            fi
+        }
+        trap cleanup_quota_port_forward EXIT
+        oc port-forward --address 127.0.0.1 service/fulfillment-internal-api \
+            "${local_port}:8001" -n "$OSAC_NAMESPACE" >"$port_forward_log" 2>&1 &
+        port_forward_pid=$!
+        for ((attempt = 1; attempt <= 30; attempt++)); do
+            grep -Fq "Forwarding from 127.0.0.1:${local_port}" "$port_forward_log" && break
+            kill -0 "$port_forward_pid" 2>/dev/null || return 1
+            sleep 1
+        done
+        grep -Fq "Forwarding from 127.0.0.1:${local_port}" "$port_forward_log" || return 1
+
+        admin_token="$(oc create token admin -n "$OSAC_NAMESPACE" --duration=10m)" || return 1
+        for dimension in "$@"; do
+            name="$(quota_default_name "$dimension")"
+            existing_id="$(grpcurl -insecure -connect-timeout 5 -max-time 30 -format json \
+                -H "authorization: Bearer ${admin_token}" \
+                -d "$(jq -cn --arg d "$dimension" '{filter: ("this.spec.dimension == \"" + $d + "\"")}')" \
+                "127.0.0.1:${local_port}" osac.private.v1.QuotaDefaultLimits/List \
+                | jq -r '.items[0].id // empty')" || return 1
+            if [[ -n "$existing_id" ]]; then
+                grpcurl -insecure -connect-timeout 5 -max-time 30 -format json \
+                    -H "authorization: Bearer ${admin_token}" \
+                    -d "$(jq -cn --arg id "$existing_id" --arg v "$value" \
+                        '{object: {id: $id, spec: {value: $v}}, updateMask: {paths: ["spec.value"]}}')" \
+                    "127.0.0.1:${local_port}" osac.private.v1.QuotaDefaultLimits/Update >/dev/null || return 1
+            else
+                grpcurl -insecure -connect-timeout 5 -max-time 30 -format json \
+                    -H "authorization: Bearer ${admin_token}" \
+                    -d "$(jq -cn --arg name "$name" --arg d "$dimension" --arg v "$value" \
+                        '{object: {metadata: {name: $name}, spec: {dimension: $d, value: $v}}}')" \
+                    "127.0.0.1:${local_port}" osac.private.v1.QuotaDefaultLimits/Create >/dev/null || return 1
+            fi
+            info "Quota default ${dimension} is at least ${value}"
+        done
+        unset admin_token
+    )
 }
 
 ensure_osac_tenant() (
@@ -7326,6 +7431,18 @@ OSAC_TOKEN_SCRIPT="oc create token -n ${OSAC_NAMESPACE} ${OSAC_SERVICE_ACCOUNT} 
     "$OSAC_API"
 
 ensure_bootstrap_external_ip_pool
+seed_quota_defaults \
+    compute.vcpus \
+    compute.memory_gib \
+    storage.volumes \
+    storage.local.gib \
+    network.external_ips \
+    network.nat_gateways \
+    network.virtual_networks \
+    images.count \
+    caas.control_planes \
+    bare_metal.instances.ci-worker-bm \
+    || die "Could not seed the E2E quota defaults"
 ensure_osac_tenant
 "$CLI_BIN" --config "$CLI_CONFIG_DIR" --tenant "$OSAC_TENANT" tenant "$OSAC_TENANT"
 wait_for_tenant_default_networking
