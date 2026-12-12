@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 from pathlib import Path
@@ -218,7 +219,7 @@ def test_external_route_lookup_filters_by_exact_prefix(monkeypatch):
 
     monkeypatch.setattr(external_ip, "_run", run)
 
-    assert external_ip._external_route_lines(EXTERNAL_IP) == [
+    assert external_ip._route_lines(EXTERNAL_IP) == [
         ["ip", "route", f"{EXTERNAL_IP}/32", "10.0.0.3"]
     ]
     assert commands == [[
@@ -340,7 +341,7 @@ def test_management_attach_uses_host_and_publishes_the_route_last(monkeypatch):
     monkeypatch.setattr(
         external_ip,
         "_ensure_management_route",
-        lambda address: events.append(("route", address)) or True,
+        lambda address, *, configured: events.append(("route", address)) or True,
     )
     monkeypatch.setattr(
         external_ip,
@@ -399,7 +400,9 @@ def test_management_attach_retry_keeps_the_existing_route(monkeypatch):
     monkeypatch.setattr(
         external_ip,
         "_ensure_management_route",
-        lambda address: pytest.fail("existing owned route must not be re-added"),
+        lambda address, *, configured: pytest.fail(
+            "existing owned route must not be re-added"
+        ),
     )
     monkeypatch.setattr(
         external_ip,
@@ -450,8 +453,10 @@ def test_management_detach_withdraws_the_route_before_removing_rules(monkeypatch
     )
     monkeypatch.setattr(
         external_ip,
-        "_delete_management_conntrack",
-        lambda address: events.append(("conntrack", address)) or True,
+        "_delete_external_conntrack",
+        lambda namespace, address, **kwargs: events.append(
+            ("conntrack", address)
+        ) or True,
     )
     monkeypatch.setattr(
         external_ip,
@@ -495,7 +500,8 @@ def test_management_detach_is_a_noop_when_owned_state_is_absent(monkeypatch):
     monkeypatch.setattr(external_ip, "_withdraw_management_route", lambda address: False)
     monkeypatch.setattr(external_ip, "_delete_iptables_rule", lambda *args, **kwargs: False)
     monkeypatch.setattr(
-        external_ip, "_delete_management_conntrack", lambda address: False
+        external_ip, "_delete_external_conntrack",
+        lambda namespace, address, **kwargs: False,
     )
     monkeypatch.setattr(external_ip, "_cleanup_management_chain", lambda: False)
 
@@ -507,11 +513,39 @@ def test_management_detach_is_a_noop_when_owned_state_is_absent(monkeypatch):
 def test_management_forward_chain_rejects_a_broad_accept(monkeypatch):
     monkeypatch.setattr(
         external_ip,
-        "_management_chain_rules",
-        lambda: [["-j", "ACCEPT"], ["-j", "RETURN"]],
+        "_chain_rules_for",
+        lambda chain: [["-j", "ACCEPT"], ["-j", "RETURN"]],
     )
 
     with pytest.raises(
         external_ip.ExternalIPProviderError, match="owner comment"
     ):
         external_ip._verify_management_forward_chain()
+
+
+def test_management_preflight_rejects_a_local_management_vip(monkeypatch):
+    record = external_ip._management_record(management_attachment())
+    monkeypatch.setattr(
+        external_ip.network,
+        "link_details",
+        lambda namespace, interface: {"flags": ["UP"]},
+    )
+
+    def run(command, check=True):
+        if command[:2] == ["sysctl", "-n"]:
+            return SimpleNamespace(returncode=0, stdout="1\n")
+        if command[:3] == ["ip", "-j", "addr"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"addr_info": [{"family": "inet", "local": MANAGEMENT_VIP}]}]
+                ),
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr(external_ip, "_run", run)
+
+    with pytest.raises(
+        external_ip.ExternalIPProviderError, match="must not be local"
+    ):
+        external_ip._management_preflight(record)
