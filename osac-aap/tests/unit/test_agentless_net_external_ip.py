@@ -292,3 +292,226 @@ def test_forwarding_chain_accepts_kernel_reordered_selectors_and_conntrack_state
     )
 
     external_ip.verify_external_forwarding_chain()
+
+
+MANAGEMENT_UID = "99999999-9999-4999-8999-999999999999"
+MANAGEMENT_EXTERNAL_IP = "198.51.100.20"
+MANAGEMENT_VIP = "192.0.2.20"
+
+
+def management_attachment():
+    return {
+        "uid": MANAGEMENT_UID,
+        "context": {
+            "external_ip": {
+                "id": "88888888-8888-4888-8888-888888888889",
+                "address": MANAGEMENT_EXTERNAL_IP,
+            },
+            "destination": {
+                "address": MANAGEMENT_VIP,
+                "routing_domain": {"type": "provider_management"},
+            },
+        },
+        "provider": {
+            "host_name": "net-node-1.example.test",
+            "host_interface": "eth1",
+            "external_interface": "eth0",
+        },
+    }
+
+
+def test_management_attach_uses_host_and_publishes_the_route_last(monkeypatch):
+    events = []
+    monkeypatch.setattr(external_ip, "_management_preflight", lambda record: None)
+    monkeypatch.setattr(external_ip, "_management_route_configured", lambda address: False)
+    monkeypatch.setattr(external_ip, "_management_route_present", lambda address: True)
+    monkeypatch.setattr(external_ip, "_verify_management_forward_chain", lambda: None)
+    monkeypatch.setattr(
+        external_ip,
+        "_ensure_management_forward_chain",
+        lambda: events.append(("chain",)) or True,
+    )
+
+    def ensure_rule(table, chain, rule, *, insert):
+        events.append(("rule", table, chain, rule, insert))
+        return True
+
+    monkeypatch.setattr(external_ip, "_ensure_iptables_rule", ensure_rule)
+    monkeypatch.setattr(
+        external_ip,
+        "_ensure_management_route",
+        lambda address: events.append(("route", address)) or True,
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_run",
+        lambda command, check=True: SimpleNamespace(returncode=0, stdout=""),
+    )
+
+    assert external_ip.reconcile_management_external_ip_attachment(
+        management_attachment()
+    ) is True
+
+    rule_indexes = [i for i, event in enumerate(events) if event[0] == "rule"]
+    route_index = next(i for i, event in enumerate(events) if event[0] == "route")
+    assert events[0] == (
+        "rule",
+        "nat",
+        "PREROUTING",
+        [
+            "-d", f"{MANAGEMENT_EXTERNAL_IP}/32",
+            "-m", "comment", "--comment", f"osac-eia:{MANAGEMENT_UID}:dnat",
+            "-j", "DNAT", "--to-destination", MANAGEMENT_VIP,
+        ],
+        False,
+    )
+    assert route_index > max(rule_indexes)
+    inbound = next(
+        event[3] for event in events
+        if event[0] == "rule" and event[2] == external_ip.MANAGEMENT_FORWARD_CHAIN
+        and event[3][0] == "-i"
+    )
+    outbound = next(
+        event[3] for event in events
+        if event[0] == "rule" and event[2] == external_ip.MANAGEMENT_FORWARD_CHAIN
+        and event[3][0] == "-s"
+    )
+    assert inbound[:4] == ["-i", "eth0", "-d", f"{MANAGEMENT_VIP}/32"]
+    assert "--ctorigdst" in inbound
+    assert f"{MANAGEMENT_EXTERNAL_IP}/32" in inbound
+    assert "DNAT" in inbound
+    assert outbound[:2] == ["-s", f"{MANAGEMENT_VIP}/32"]
+    assert "--ctorigdst" in outbound
+    assert "ESTABLISHED,RELATED" in outbound
+    assert not any(
+        rule[-2:] == ["-j", "SNAT"] or "--to-source" in rule
+        for _, _, _, rule, _ in (event for event in events if event[0] == "rule")
+    )
+
+
+def test_management_attach_retry_keeps_the_existing_route(monkeypatch):
+    monkeypatch.setattr(external_ip, "_management_preflight", lambda record: None)
+    monkeypatch.setattr(external_ip, "_management_route_configured", lambda address: True)
+    monkeypatch.setattr(external_ip, "_management_route_present", lambda address: True)
+    monkeypatch.setattr(external_ip, "_verify_management_forward_chain", lambda: None)
+    monkeypatch.setattr(external_ip, "_ensure_management_forward_chain", lambda: False)
+    monkeypatch.setattr(external_ip, "_ensure_iptables_rule", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        external_ip,
+        "_ensure_management_route",
+        lambda address: pytest.fail("existing owned route must not be re-added"),
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_run",
+        lambda command, check=True: SimpleNamespace(returncode=0, stdout=""),
+    )
+
+    assert external_ip.reconcile_management_external_ip_attachment(
+        management_attachment()
+    ) is False
+
+
+def test_management_attach_refuses_a_foreign_route_before_writing(monkeypatch):
+    events = []
+    monkeypatch.setattr(external_ip, "_management_preflight", lambda record: None)
+    monkeypatch.setattr(
+        external_ip,
+        "_run",
+        lambda command, check=True: SimpleNamespace(
+            returncode=0,
+            stdout=f"ip route {MANAGEMENT_EXTERNAL_IP}/32 10.0.0.1\n",
+        ),
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_ensure_iptables_rule",
+        lambda *args, **kwargs: events.append(("rule", args)) or True,
+    )
+
+    with pytest.raises(external_ip.ExternalIPProviderError, match="not owned"):
+        external_ip.reconcile_management_external_ip_attachment(management_attachment())
+    assert events == []
+
+
+def test_management_detach_withdraws_the_route_before_removing_rules(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        external_ip,
+        "_withdraw_management_route",
+        lambda address: events.append(("route", address)) or True,
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_delete_iptables_rule",
+        lambda table, chain, rule, **kwargs: events.append(
+            ("rule", table, chain, rule)
+        ) or True,
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_delete_management_conntrack",
+        lambda address: events.append(("conntrack", address)) or True,
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_cleanup_management_chain",
+        lambda: events.append(("chain",)) or True,
+    )
+
+    assert external_ip.delete_management_external_ip_attachment(
+        management_attachment()
+    ) is True
+
+    assert [event[0] for event in events] == [
+        "route", "rule", "rule", "rule", "conntrack", "chain",
+    ]
+    assert events[0] == ("route", MANAGEMENT_EXTERNAL_IP)
+    assert events[-1] == ("chain",)
+
+
+def test_management_detach_refuses_a_foreign_route_before_cleanup(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        external_ip,
+        "_run",
+        lambda command, check=True: SimpleNamespace(
+            returncode=0,
+            stdout=f"ip route {MANAGEMENT_EXTERNAL_IP}/32 10.0.0.1\n",
+        ),
+    )
+    monkeypatch.setattr(
+        external_ip,
+        "_delete_iptables_rule",
+        lambda *args, **kwargs: events.append(("rule", args)) or True,
+    )
+
+    with pytest.raises(external_ip.ExternalIPProviderError, match="not owned"):
+        external_ip.delete_management_external_ip_attachment(management_attachment())
+    assert events == []
+
+
+def test_management_detach_is_a_noop_when_owned_state_is_absent(monkeypatch):
+    monkeypatch.setattr(external_ip, "_withdraw_management_route", lambda address: False)
+    monkeypatch.setattr(external_ip, "_delete_iptables_rule", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        external_ip, "_delete_management_conntrack", lambda address: False
+    )
+    monkeypatch.setattr(external_ip, "_cleanup_management_chain", lambda: False)
+
+    assert external_ip.delete_management_external_ip_attachment(
+        management_attachment()
+    ) is False
+
+
+def test_management_forward_chain_rejects_a_broad_accept(monkeypatch):
+    monkeypatch.setattr(
+        external_ip,
+        "_management_chain_rules",
+        lambda: [["-j", "ACCEPT"], ["-j", "RETURN"]],
+    )
+
+    with pytest.raises(
+        external_ip.ExternalIPProviderError, match="owner comment"
+    ):
+        external_ip._verify_management_forward_chain()

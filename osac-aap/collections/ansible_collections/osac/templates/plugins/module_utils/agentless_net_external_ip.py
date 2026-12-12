@@ -408,3 +408,367 @@ def delete_external_ip_attachment(attachment: dict[str, Any]) -> bool:
         changed = _delete_external_conntrack(namespace, external_ip) or changed
     changed = _cleanup_empty_external_chain() or changed
     return changed
+
+
+MANAGEMENT_FORWARD_CHAIN = "OSAC-MGMT-EXTERNAL"
+MANAGEMENT_ROUTE_TAG = 4242
+MANAGEMENT_PROVIDER_KEYS = {"host_name", "host_interface", "external_interface"}
+MANAGEMENT_ROUTING_DOMAIN_KEYS = {"type"}
+SAFE_HOST_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,253}$")
+
+
+def _management_record(attachment: dict[str, Any]) -> dict[str, str]:
+    """Validate the resolved management attachment path used by the helpers."""
+    if not isinstance(attachment, dict):
+        raise ExternalIPProviderError("management attachment state is invalid")
+    owner = _owner(attachment.get("uid"))
+    context = attachment.get("context")
+    if not isinstance(context, dict):
+        raise ExternalIPProviderError("management attachment context is invalid")
+    external = context.get("external_ip")
+    destination = context.get("destination")
+    if not isinstance(external, dict) or not isinstance(destination, dict):
+        raise ExternalIPProviderError("management attachment destination is invalid")
+    external_ip = _ipv4(external.get("address"), "ExternalIP address")
+    vip = _ipv4(destination.get("address"), "management destination address")
+    domain = destination.get("routing_domain")
+    if (
+        not isinstance(domain, dict)
+        or set(domain) != MANAGEMENT_ROUTING_DOMAIN_KEYS
+        or domain.get("type") != "provider_management"
+    ):
+        raise ExternalIPProviderError("management attachment routing domain is invalid")
+    provider = attachment.get("provider")
+    if not isinstance(provider, dict) or set(provider) != MANAGEMENT_PROVIDER_KEYS:
+        raise ExternalIPProviderError("management attachment provider state is invalid")
+    host_name = provider.get("host_name")
+    if not isinstance(host_name, str) or SAFE_HOST_NAME.fullmatch(host_name) is None:
+        raise ExternalIPProviderError("management attachment host name is invalid")
+    return {
+        "uid": attachment["uid"],
+        "owner": owner,
+        "external_ip": external_ip,
+        "vip": vip,
+        "host_interface": _interface(provider.get("host_interface"), "management host interface"),
+        "external_interface": _interface(
+            provider.get("external_interface"), "management external interface"
+        ),
+    }
+
+
+def _management_preflight(record: dict[str, str]) -> None:
+    """Require forwarding and ready host links; never change forwarding policy."""
+    for interface, context in (
+        (record["host_interface"], "management host interface"),
+        (record["external_interface"], "management external interface"),
+    ):
+        link = network.link_details(None, interface)
+        if link is None or "UP" not in link.get("flags", []):
+            raise ExternalIPProviderError(f"{context} is not ready")
+    forwarding = _run(["sysctl", "-n", "net.ipv4.ip_forward"]).stdout.strip()
+    if forwarding != "1":
+        raise ExternalIPProviderError(
+            "host IPv4 forwarding must be enabled before management attachment"
+        )
+
+
+def _management_route_prefix(address: str) -> str:
+    return f"{_ipv4(address, 'ExternalIP address')}/32"
+
+
+def _management_route_lines(address: str) -> list[list[str]]:
+    prefix = _management_route_prefix(address)
+    pattern = f"^ip route {re.escape(prefix)}[[:space:]]"
+    output = _run(["vtysh", "-c", f"show running-config | include {pattern}"]).stdout
+    return [shlex.split(line.strip()) for line in output.splitlines() if line.strip()]
+
+
+def _management_route_is_owned(line: list[str], prefix: str) -> bool:
+    if len(line) < 3 or line[:3] != ["ip", "route", prefix]:
+        return False
+    if len(line) < 4 or line[3].lower() not in {"null0", "blackhole", "reject"}:
+        return False
+    if "tag" not in line:
+        return False
+    tag_index = line.index("tag") + 1
+    return tag_index < len(line) and line[tag_index] == str(MANAGEMENT_ROUTE_TAG)
+
+
+def _management_route_configured(address: str) -> bool:
+    prefix = _management_route_prefix(address)
+    configured = _management_route_lines(address)
+    foreign = [line for line in configured if not _management_route_is_owned(line, prefix)]
+    if foreign:
+        raise ExternalIPProviderError(
+            "ExternalIP /32 route is not owned by OSAC management attachments"
+        )
+    return bool(configured)
+
+
+def _management_route_present(address: str) -> bool:
+    prefix = _management_route_prefix(address)
+    result = _run(["vtysh", "-c", f"show ip route {prefix}"], check=False)
+    return (
+        result.returncode == 0
+        and prefix in result.stdout
+        and "null0" in result.stdout.lower()
+    )
+
+
+def _ensure_management_route(address: str) -> bool:
+    prefix = _management_route_prefix(address)
+    changed = False
+    if not _management_route_configured(address):
+        _run(
+            [
+                "vtysh",
+                "-c",
+                "configure terminal",
+                "-c",
+                f"ip route {prefix} Null0 tag {MANAGEMENT_ROUTE_TAG}",
+                "-c",
+                "end",
+            ]
+        )
+        changed = True
+    if not _management_route_present(address):
+        raise ExternalIPProviderError("ExternalIP /32 route did not converge")
+    return changed
+
+
+def _withdraw_management_route(address: str) -> bool:
+    prefix = _management_route_prefix(address)
+    changed = False
+    if _management_route_configured(address):
+        _run(
+            [
+                "vtysh",
+                "-c",
+                "configure terminal",
+                "-c",
+                f"no ip route {prefix} Null0",
+                "-c",
+                "end",
+            ]
+        )
+        changed = True
+    if _management_route_lines(address):
+        raise ExternalIPProviderError("ExternalIP /32 route remains after withdrawal")
+    if _management_route_present(address):
+        raise ExternalIPProviderError("an ExternalIP /32 route remains after withdrawal")
+    return changed
+
+
+def _management_chain_rules() -> list[list[str]]:
+    return network.iptables_chain_rules(_run, "filter", MANAGEMENT_FORWARD_CHAIN)
+
+
+def _verify_management_forward_chain() -> None:
+    rules = _management_chain_rules()
+    if not rules:
+        raise ExternalIPProviderError("management forwarding chain has no rules")
+    if rules[-1] != ["-j", "RETURN"] or rules.count(["-j", "RETURN"]) != 1:
+        raise ExternalIPProviderError(
+            "management forwarding chain must end with one RETURN"
+        )
+    for rule in rules[:-1]:
+        if not rule or rule[-1] != "ACCEPT" or "-j" not in rule:
+            raise ExternalIPProviderError("management forwarding chain has an unsupported rule")
+        try:
+            comment = rule[rule.index("--comment") + 1]
+        except (ValueError, IndexError) as error:
+            raise ExternalIPProviderError(
+                "management forwarding rule has no owner comment"
+            ) from error
+        match = OWNER_COMMENT.fullmatch(comment)
+        if match is None:
+            raise ExternalIPProviderError("management forwarding rule owner is invalid")
+        if "--ctorigdst" not in rule or "-m" not in rule:
+            raise ExternalIPProviderError(
+                "management forwarding rule is not connection scoped"
+            )
+        origin_index = rule.index("--ctorigdst") + 1
+        if origin_index >= len(rule) or not rule[origin_index].endswith("/32"):
+            raise ExternalIPProviderError(
+                "management forwarding rule has an invalid original destination"
+            )
+        address_option = "-d" if match.group(2) == "in" else "-s"
+        if address_option not in rule:
+            raise ExternalIPProviderError(
+                "management forwarding rule is not address scoped"
+            )
+        address_index = rule.index(address_option) + 1
+        if address_index >= len(rule) or not rule[address_index].endswith("/32"):
+            raise ExternalIPProviderError(
+                "management forwarding rule has an invalid address"
+            )
+        if match.group(2) == "in":
+            if "-i" not in rule or "DNAT" not in rule:
+                raise ExternalIPProviderError(
+                    "management inbound forwarding rule is not interface scoped"
+                )
+        elif "ESTABLISHED,RELATED" not in rule:
+            raise ExternalIPProviderError(
+                "management reply forwarding rule is not connection scoped"
+            )
+
+
+def _ensure_management_forward_chain() -> bool:
+    changed = False
+    exists = _run(
+        ["iptables", "-w", "-t", "filter", "-S", MANAGEMENT_FORWARD_CHAIN],
+        check=False,
+    )
+    if exists.returncode != 0:
+        _run(
+            ["iptables", "-w", "-t", "filter", "-N", MANAGEMENT_FORWARD_CHAIN]
+        )
+        changed = True
+    forward = _run(["iptables", "-w", "-t", "filter", "-S", "FORWARD"]).stdout.splitlines()
+    hook = f"-A FORWARD -j {MANAGEMENT_FORWARD_CHAIN}"
+    if forward.count(hook) > 1:
+        raise ExternalIPProviderError("duplicate management forwarding hooks exist")
+    if hook not in forward:
+        _run(
+            ["iptables", "-w", "-t", "filter", "-I", "FORWARD", "2", "-j",
+             MANAGEMENT_FORWARD_CHAIN]
+        )
+        changed = True
+    rules = _management_chain_rules()
+    if ["-j", "RETURN"] not in rules:
+        _run(
+            ["iptables", "-w", "-t", "filter", "-A", MANAGEMENT_FORWARD_CHAIN,
+             "-j", "RETURN"]
+        )
+        changed = True
+    _verify_management_forward_chain()
+    return changed
+
+
+def _management_nat_rule(record: dict[str, str]) -> list[str]:
+    return [
+        "-d", f"{record['external_ip']}/32",
+        "-m", "comment", "--comment", f"{record['owner']}:dnat",
+        "-j", "DNAT", "--to-destination", record["vip"],
+    ]
+
+
+def _management_forward_rules(record: dict[str, str]) -> tuple[list[str], list[str]]:
+    external = f"{record['external_ip']}/32"
+    vip = f"{record['vip']}/32"
+    owner = record["owner"]
+    inbound = [
+        "-i", record["external_interface"],
+        "-d", vip,
+        "-m", "conntrack", "--ctstate", "DNAT", "--ctorigdst", external,
+        "-m", "comment", "--comment", f"{owner}:in",
+        "-j", "ACCEPT",
+    ]
+    outbound = [
+        "-s", vip,
+        "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "--ctorigdst", external,
+        "-m", "comment", "--comment", f"{owner}:out",
+        "-j", "ACCEPT",
+    ]
+    return inbound, outbound
+
+
+def _management_conntrack_matches(address: str) -> list[str]:
+    needle = {f"src={address}", f"dst={address}"}
+    matches: list[str] = []
+    for selector in ("-s", "-d"):
+        result = _run(
+            ["conntrack", "-L", "-f", "ipv4", selector, address],
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ExternalIPProviderError(
+                "could not inspect management connection state"
+            )
+        matches.extend(
+            line for line in result.stdout.splitlines() if needle.intersection(line.split())
+        )
+    return matches
+
+
+def _delete_management_conntrack(address: str) -> bool:
+    changed = False
+    if _management_conntrack_matches(address):
+        _run(["conntrack", "-D", "-f", "ipv4", "-d", address], check=False)
+        _run(["conntrack", "-D", "-f", "ipv4", "-s", address], check=False)
+        changed = True
+    if _management_conntrack_matches(address):
+        raise ExternalIPProviderError(
+            "management connection state remains after cleanup"
+        )
+    return changed
+
+
+def _cleanup_management_chain() -> bool:
+    rules = _management_chain_rules()
+    if not rules:
+        return False
+    if rules != [["-j", "RETURN"]]:
+        return False
+    hook = [
+        "iptables", "-w", "-t", "filter", "-C", "FORWARD",
+        "-j", MANAGEMENT_FORWARD_CHAIN,
+    ]
+    if _run(hook, check=False).returncode == 0:
+        _run(
+            ["iptables", "-w", "-t", "filter", "-D", "FORWARD",
+             "-j", MANAGEMENT_FORWARD_CHAIN]
+        )
+    _run(["iptables", "-w", "-t", "filter", "-F", MANAGEMENT_FORWARD_CHAIN])
+    _run(["iptables", "-w", "-t", "filter", "-X", MANAGEMENT_FORWARD_CHAIN])
+    return True
+
+
+def reconcile_management_external_ip_attachment(attachment: dict[str, Any]) -> bool:
+    """Install host DNAT for a provider management destination and publish its /32."""
+    record = _management_record(attachment)
+    _management_preflight(record)
+    route_configured = _management_route_configured(record["external_ip"])
+    changed = _ensure_iptables_rule(
+        "nat", "PREROUTING", _management_nat_rule(record), insert=False
+    )
+    changed = _ensure_management_forward_chain() or changed
+    inbound, outbound = _management_forward_rules(record)
+    changed = _ensure_iptables_rule(
+        "filter", MANAGEMENT_FORWARD_CHAIN, inbound, insert=True
+    ) or changed
+    changed = _ensure_iptables_rule(
+        "filter", MANAGEMENT_FORWARD_CHAIN, outbound, insert=True
+    ) or changed
+    _verify_management_forward_chain()
+    if not route_configured:
+        changed = _ensure_management_route(record["external_ip"]) or changed
+    elif not _management_route_present(record["external_ip"]):
+        raise ExternalIPProviderError("ExternalIP /32 route did not converge")
+    if _run(
+        ["iptables", "-w", "-t", "nat", "-C", "PREROUTING", *_management_nat_rule(record)],
+        check=False,
+    ).returncode != 0:
+        raise ExternalIPProviderError(
+            "management DNAT rule is absent after route installation"
+        )
+    return changed
+
+
+def delete_management_external_ip_attachment(attachment: dict[str, Any]) -> bool:
+    """Withdraw the owned route, then remove only this attachment's host state."""
+    record = _management_record(attachment)
+    changed = _withdraw_management_route(record["external_ip"])
+    changed = _delete_iptables_rule(
+        "nat", "PREROUTING", _management_nat_rule(record)
+    ) or changed
+    inbound, outbound = _management_forward_rules(record)
+    changed = _delete_iptables_rule(
+        "filter", MANAGEMENT_FORWARD_CHAIN, inbound
+    ) or changed
+    changed = _delete_iptables_rule(
+        "filter", MANAGEMENT_FORWARD_CHAIN, outbound
+    ) or changed
+    changed = _delete_management_conntrack(record["external_ip"]) or changed
+    changed = _cleanup_management_chain() or changed
+    return changed
