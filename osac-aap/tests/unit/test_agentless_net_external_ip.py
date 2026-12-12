@@ -326,7 +326,9 @@ def test_management_attach_uses_host_and_publishes_the_route_last(monkeypatch):
     monkeypatch.setattr(external_ip, "_management_preflight", lambda record: None)
     monkeypatch.setattr(external_ip, "_management_route_configured", lambda address: False)
     monkeypatch.setattr(external_ip, "_management_route_present", lambda address: True)
-    monkeypatch.setattr(external_ip, "_verify_management_forward_chain", lambda: None)
+    monkeypatch.setattr(
+        external_ip, "_verify_management_forward_chain", lambda record: None
+    )
     monkeypatch.setattr(
         external_ip,
         "_ensure_management_forward_chain",
@@ -355,16 +357,14 @@ def test_management_attach_uses_host_and_publishes_the_route_last(monkeypatch):
 
     rule_indexes = [i for i, event in enumerate(events) if event[0] == "rule"]
     route_index = next(i for i, event in enumerate(events) if event[0] == "route")
-    assert events[0] == (
-        "rule",
-        "nat",
-        "PREROUTING",
-        [
-            "-d", f"{MANAGEMENT_EXTERNAL_IP}/32",
-            "-m", "comment", "--comment", f"osac-eia:{MANAGEMENT_UID}:dnat",
-            "-j", "DNAT", "--to-destination", MANAGEMENT_VIP,
-        ],
-        False,
+    dnat = [
+        "-d", f"{MANAGEMENT_EXTERNAL_IP}/32",
+        "-m", "comment", "--comment", f"osac-eia:{MANAGEMENT_UID}:dnat",
+        "-j", "DNAT", "--to-destination", MANAGEMENT_VIP,
+    ]
+    assert events[0] == ("rule", "nat", "PREROUTING", ["-i", "eth0", *dnat], False)
+    assert events[1] == (
+        "rule", "nat", "PREROUTING", ["-i", "osacvn+", *dnat], False
     )
     assert route_index > max(rule_indexes)
     inbound = next(
@@ -372,6 +372,12 @@ def test_management_attach_uses_host_and_publishes_the_route_last(monkeypatch):
         if event[0] == "rule" and event[2] == external_ip.MANAGEMENT_FORWARD_CHAIN
         and event[3][0] == "-i"
     )
+    tenant_inbound = next(
+        event[3] for event in events
+        if event[0] == "rule" and event[2] == external_ip.MANAGEMENT_FORWARD_CHAIN
+        and event[3][0] == "-i" and event[3][1] == "osacvn+"
+    )
+    assert tenant_inbound[:4] == ["-i", "osacvn+", "-d", f"{MANAGEMENT_VIP}/32"]
     outbound = next(
         event[3] for event in events
         if event[0] == "rule" and event[2] == external_ip.MANAGEMENT_FORWARD_CHAIN
@@ -394,7 +400,9 @@ def test_management_attach_retry_keeps_the_existing_route(monkeypatch):
     monkeypatch.setattr(external_ip, "_management_preflight", lambda record: None)
     monkeypatch.setattr(external_ip, "_management_route_configured", lambda address: True)
     monkeypatch.setattr(external_ip, "_management_route_present", lambda address: True)
-    monkeypatch.setattr(external_ip, "_verify_management_forward_chain", lambda: None)
+    monkeypatch.setattr(
+        external_ip, "_verify_management_forward_chain", lambda record: None
+    )
     monkeypatch.setattr(external_ip, "_ensure_management_forward_chain", lambda: False)
     monkeypatch.setattr(external_ip, "_ensure_iptables_rule", lambda *args, **kwargs: False)
     monkeypatch.setattr(
@@ -461,7 +469,7 @@ def test_management_detach_withdraws_the_route_before_removing_rules(monkeypatch
     monkeypatch.setattr(
         external_ip,
         "_cleanup_management_chain",
-        lambda: events.append(("chain",)) or True,
+        lambda record: events.append(("chain",)) or True,
     )
 
     assert external_ip.delete_management_external_ip_attachment(
@@ -469,7 +477,7 @@ def test_management_detach_withdraws_the_route_before_removing_rules(monkeypatch
     ) is True
 
     assert [event[0] for event in events] == [
-        "route", "rule", "rule", "rule", "conntrack", "chain",
+        "route", "rule", "rule", "rule", "rule", "rule", "conntrack", "chain",
     ]
     assert events[0] == ("route", MANAGEMENT_EXTERNAL_IP)
     assert events[-1] == ("chain",)
@@ -503,7 +511,9 @@ def test_management_detach_is_a_noop_when_owned_state_is_absent(monkeypatch):
         external_ip, "_delete_external_conntrack",
         lambda namespace, address, **kwargs: False,
     )
-    monkeypatch.setattr(external_ip, "_cleanup_management_chain", lambda: False)
+    monkeypatch.setattr(
+        external_ip, "_cleanup_management_chain", lambda record: False
+    )
 
     assert external_ip.delete_management_external_ip_attachment(
         management_attachment()
@@ -520,7 +530,7 @@ def test_management_forward_chain_rejects_a_broad_accept(monkeypatch):
     with pytest.raises(
         external_ip.ExternalIPProviderError, match="owner comment"
     ):
-        external_ip._verify_management_forward_chain()
+        external_ip._verify_management_forward_chain(management_attachment())
 
 
 def test_management_preflight_rejects_a_local_management_vip(monkeypatch):
