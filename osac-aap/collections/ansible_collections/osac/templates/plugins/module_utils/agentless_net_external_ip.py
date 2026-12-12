@@ -150,9 +150,10 @@ def _owned_forward_rules(
     return owned
 
 
-def verify_external_forwarding_chain() -> None:
+def verify_external_forwarding_chain(rules: list[list[str]] | None = None) -> None:
     """Reject broad rules in the shared chain used before VN host isolation drops."""
-    rules = _chain_rules()
+    if rules is None:
+        rules = _chain_rules()
     if not rules:
         return
     for rule, match in _owned_forward_rules(rules, "ExternalIP"):
@@ -219,7 +220,7 @@ def _ensure_forward_chain(
         )
         changed = True
     if verify is not None:
-        verify()
+        verify(rules)
     return changed
 
 
@@ -398,7 +399,7 @@ def _cleanup_forward_chain(chain_name: str, verify) -> bool:
     rules = _chain_rules_for(chain_name)
     if not rules:
         return False
-    verify()
+    verify(rules)
     if rules != [["-j", "RETURN"]]:
         return False
     hook = ["iptables", "-w", "-t", "filter", "-C", "FORWARD", "-j", chain_name]
@@ -678,8 +679,11 @@ def _management_forward_rules(
     )
 
 
-def _verify_management_forward_chain(record: dict[str, str]) -> None:
-    rules = _chain_rules_for(MANAGEMENT_FORWARD_CHAIN)
+def _verify_management_forward_chain(
+    record: dict[str, str], rules: list[list[str]] | None = None
+) -> None:
+    if rules is None:
+        rules = _chain_rules_for(MANAGEMENT_FORWARD_CHAIN)
     for rule, match in _owned_forward_rules(rules, "management"):
         comment = rule[rule.index("--comment") + 1]
         origin = rule[rule.index("--ctorigdst") + 1]
@@ -723,7 +727,7 @@ def _ensure_management_forward_chain() -> bool:
 def _cleanup_management_chain(record: dict[str, str]) -> bool:
     return _cleanup_forward_chain(
         MANAGEMENT_FORWARD_CHAIN,
-        lambda: _verify_management_forward_chain(record),
+        lambda rules: _verify_management_forward_chain(record, rules),
     )
 
 
