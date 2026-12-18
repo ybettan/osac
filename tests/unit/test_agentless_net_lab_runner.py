@@ -4176,3 +4176,67 @@ def test_dhcp_lease_uniqueness_is_scoped_to_virtual_network(tmp_path):
     same_network = run_case({"a1": "vn-a", "b1": "vn-a"})
     assert same_network.returncode != 0
     assert "duplicate address 10.250.0.2 in VirtualNetwork vn-a" in same_network.stderr
+
+
+CAAS_RUNNER = REPO_ROOT / "vlan-e2e-caas.sh"
+CAAS_VALUES = REPO_ROOT / "tests/e2e/agentless_net/lab/caas-values.yaml"
+
+
+def test_caas_lab_overlay_and_runner_agree_on_the_provider_profile() -> None:
+    runner = CAAS_RUNNER.read_text()
+    values = yaml.safe_load(CAAS_VALUES.read_text())
+
+    assert 'export OSAC_PROFILE="${OSAC_PROFILE:-caas-ci}"' in runner
+    assert "export VLAN_E2E_CAAS_LAB=true" in runner
+
+    networking = values["global"]["networking"]
+    assert networking["provisioningEnabled"] is True
+    assert networking["fabricManager"] == "agentless_net"
+    assert networking["k8sManager"] == ""
+    assert networking["agentlessNet"]["transitPoolCidr"] == "100.64.0.0/16"
+    assert networking["networkClass"]["addressPlan"] == {"overlay": 0, "fabric": 0.75, "lbVip": 0.25}
+    # VMaaS has no Kubernetes manager on this provider-only lab; CaaS and BMaaS
+    # stay enabled because CaaS workers are BareMetalInstances.
+    assert values["global"]["services"] == {
+        "caas": {"enabled": True},
+        "vmaas": {"enabled": False},
+        "bmaas": {"enabled": True},
+    }
+
+    # The overlay and the runner must agree on the provider state file and
+    # external interface, or AAP tasks read a different lab state.
+    config = values["aap"]["instanceGroups"]["networkFulfillment"]["config"]
+    assert config["AGENTLESS_NET_EXTERNAL_INTERFACE"] == "eth2"
+    assert config["AGENTLESS_NET_STATE_FILE"] in runner
+
+
+def test_caas_lab_refuses_to_convert_an_incompatible_release() -> None:
+    up_start = INFRA_SOURCE.index("\nvlan_infra_up() {")
+    up_end = INFRA_SOURCE.index("\nvlan_infra_prepare_cleanup() {", up_start)
+    up_block = INFRA_SOURCE[up_start:up_end]
+
+    assert "refusing to convert it in place" in up_block
+    assert ".service.caasEnabled == true" in up_block
+    assert "addressPlan.lbVip // 0" in up_block
+    assert "-f ${VLAN_E2E_EXTRA_VALUES_FILE}" in up_block
+    assert "mode 0600" in up_block
+
+
+def test_caas_runner_cleans_up_only_through_the_run_journal() -> None:
+    runner = CAAS_RUNNER.read_text()
+
+    assert "caas_journal_load" in runner
+    assert '[[ "$CAAS_PREFIX" == "${CAAS_PREFIX_BASE}-"* ]]' in runner
+    assert "caas_cli delete cluster" in runner
+    assert "--catalog-item" in runner
+    assert "--node-set" in runner
+    assert "--network-attachment" in runner
+    # The runner never creates its own networking resources.
+    for forbidden in (
+        "caas_cli create virtualnetwork",
+        "caas_cli create subnet",
+        "caas_cli create externalip",
+        "caas_cli create natgateway",
+        "caas_cli create externalipattachment",
+    ):
+        assert forbidden not in runner

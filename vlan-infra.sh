@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Shared OSAC AgentlessNet VLAN development lab infrastructure.
 #
-# This file is a library sourced by vlan-e2e-agentless.sh and
-# vlan-e2e-bmaas.sh. It provides the shared configuration, helper functions,
-# and the idempotent infrastructure stages:
+# This file is a library sourced by vlan-e2e-agentless.sh,
+# vlan-e2e-bmaas.sh, and vlan-e2e-caas.sh. It provides the shared
+# configuration, helper functions, and the idempotent infrastructure stages:
 #   1. Boot or reuse the SNO with cluster-tool.
 #   2. Build and push runtime images when source inputs changed, or reuse tags.
 #      AAP_IMAGE, OPERATOR_IMAGE, FULFILLMENT_IMAGE, and BMF_IMAGE can name
@@ -75,6 +75,16 @@ DHCP_CLIENT_PREFIX="${DHCP_CLIENT_PREFIX:-osac6752-$(date -u +%Y%m%d%H%M%S)}"
 IMPLEMENTATION_BRANCH_NAME="${VLAN_E2E_RUNTIME_BRANCH:-e2e}"
 
 BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-bmaas/host-ports.json}"
+
+# The CaaS runner installs a second lab-only profile: caas-ci plus an
+# AgentlessNet overlay that enables provider networking, CaaS, and the guest
+# ingress address range. The BMaaS/VMaaS defaults above stay unchanged.
+VLAN_E2E_CAAS_LAB="${VLAN_E2E_CAAS_LAB:-false}"
+CAAS_VALUES_FILE="${CAAS_VALUES_FILE:-${FABRIC_DIR}/caas-values.yaml}"
+CAAS_WORKER_INSTANCE_TYPE="${CAAS_WORKER_INSTANCE_TYPE:-ci-worker-bm}"
+# Optional run-scoped values file (0600) written by the CaaS runner for DNS
+# settings and credentials that must not live in Git.
+VLAN_E2E_EXTRA_VALUES_FILE="${VLAN_E2E_EXTRA_VALUES_FILE:-}"
 
 resolve_runtime_source() {
     local repo="$1" implementation_branch="$2" source_commit
@@ -757,6 +767,14 @@ ensure_containerlab_net_node() {
         node_state="$(docker inspect -f '{{.State.Running}}' "$CONTAINERLAB_NET_NODE")"
         [[ "$node_state" == true ]] \
             || die "The Containerlab network node exists but is stopped; refusing to modify a partial lab"
+        # The topology name is fixed, so only one lab can own it. Reusing the
+        # network node of another clone would point this run's provider
+        # inventory at addresses the running fabric does not have.
+        local management_addresses
+        management_addresses="$(docker exec "$CONTAINERLAB_NET_NODE" \
+            ip -o -4 addr show 2>/dev/null | awk '{print $4}')"
+        grep -qw "${MGMT_PREFIX}.30" <<<"${management_addresses//\// }" \
+            || die "The running Containerlab topology belongs to another lab (network node addresses: ${management_addresses:-none}, expected ${MGMT_PREFIX}.30). Tear that lab down before running the CaaS profile."
         ensure_containerlab_switches
         assert_containerlab_switch_images
         info "Reusing the running Containerlab network node."
@@ -2304,6 +2322,7 @@ deployment_settings() {
       networking: {
         fabricManager: .global.networking.fabricManager,
         k8sManager: .global.networking.k8sManager,
+        provisioningEnabled: (.global.networking.provisioningEnabled // false),
         addressPlan: .global.networking.networkClass.addressPlan
       }
     }'
@@ -6469,6 +6488,12 @@ bmaas_test_infra_dir() {
 }
 
 bmaas_test_infra_ref() {
+    if [[ "${VLAN_E2E_CAAS_LAB:-false}" == true ]]; then
+        # The CaaS lab needs the virtual BMH sizing inputs (BMH_CPU,
+        # BMH_MEMORY_MIB) that this revision adds.
+        printf '%s\n' "${OSAC_TEST_INFRA_REF:-994c29331b924506748c860b136ca38f7637b50e}"
+        return 0
+    fi
     printf '%s\n' "${OSAC_TEST_INFRA_REF:-4cacab7f7afe56ed111465e096c0331771edfda9}"
 }
 
@@ -6633,6 +6658,8 @@ bmaas_prepare_hosts() {
                 KUBECONFIG="$KUBECONFIG" \
                 BMH_NAMESPACE="$bmh_namespace" \
                 BMH_COUNT=1 \
+                BMH_CPU="${BMAAS_HOST_CPU:-4}" \
+                BMH_MEMORY_MIB="${BMAAS_HOST_MEMORY_MIB:-8192}" \
                 bash "$setup_script" 9>&-
             [[ -f "$inventory_file" ]] \
                 || die "BMaaS CI setup did not write its raw host inventory"
@@ -6688,6 +6715,22 @@ PY
     fi
     sudo ip link set "$host_link" master "$bridge"
     sudo ip link set "$bridge" up
+
+    # The CaaS lab must own this fabric port. If another lab's virtual host is
+    # still attached to the same bridge, both hosts would share one switch
+    # segment and the worker address checks would be meaningless.
+    if [[ "${VLAN_E2E_CAAS_LAB:-false}" == true ]]; then
+        local attached_others
+        attached_others="$(virsh list --all --name | while read -r domain; do
+            [[ -n "$domain" ]] || continue
+            if virsh domiflist "$domain" 2>/dev/null \
+                | awk -v bridge="$bridge" '$3 == bridge { found = 1 } END { exit !found }'; then
+                printf '%s\n' "$domain"
+            fi
+        done | grep -vx "$bmh_name" || true)"
+        [[ -z "$attached_others" ]] \
+            || die "The CaaS fabric bridge ${bridge} already serves ${attached_others}; tear down the other lab before running the CaaS profile"
+    fi
 
     # Docker sets the host FORWARD policy to DROP and
     # bridge-nf-call-iptables routes bridged IPv4 through it, so the
@@ -6903,6 +6946,16 @@ vlan_infra_init() {
         || die "VLAN_E2E_TAKE_OWNERSHIP must be true or false"
     [[ "$VLAN_E2E_REUSE_INFRA" == true || "$VLAN_E2E_REUSE_INFRA" == false ]] \
         || die "VLAN_E2E_REUSE_INFRA must be true or false"
+    [[ "$VLAN_E2E_CAAS_LAB" == true || "$VLAN_E2E_CAAS_LAB" == false ]] \
+        || die "VLAN_E2E_CAAS_LAB must be true or false"
+    if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+        [[ "$OSAC_PROFILE" == caas-ci ]] \
+            || die "The CaaS lab requires OSAC_PROFILE=caas-ci; got ${OSAC_PROFILE}"
+        [[ -f "$CAAS_VALUES_FILE" ]] \
+            || die "The CaaS lab values overlay is missing: ${CAAS_VALUES_FILE}"
+        [[ "$CAAS_WORKER_INSTANCE_TYPE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
+            || die "CAAS_WORKER_INSTANCE_TYPE must be a DNS label"
+    fi
     if [[ "$CLEANUP_MODE" != true ]]; then
         [[ "$CUMULUS_VERSION" =~ ^5\.[0-9]+\.[0-9]+$ ]] \
             || die "CUMULUS_VERSION must be an exact Cumulus release such as 5.16.5"
@@ -7247,11 +7300,28 @@ fi
 # Phase 2 continues with the idempotent OSAC install or upgrade.
 OVERLAY_FILE="${INSTALLER_DIR}/values/agentless-net-stub.yaml"
 [[ -f "$OVERLAY_FILE" ]] || die "AgentlessNet VirtualNetwork/Subnet overlay is missing: ${OVERLAY_FILE}"
+if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+    # The CaaS lab is a provider-networking deployment with its own services
+    # and address plan. The BMaaS-only stub overlay would replace the installed
+    # tenant list and service set, so it is not applied here.
+    [[ -f "$CAAS_VALUES_FILE" ]] \
+        || die "The CaaS lab values overlay is missing: ${CAAS_VALUES_FILE}"
+    OVERLAY_ARGS="-f ${CAAS_VALUES_FILE}"
+else
+    OVERLAY_ARGS="-f ${OVERLAY_FILE}"
+fi
+if [[ -n "$VLAN_E2E_EXTRA_VALUES_FILE" ]]; then
+    [[ -f "$VLAN_E2E_EXTRA_VALUES_FILE" && ! -L "$VLAN_E2E_EXTRA_VALUES_FILE" ]] \
+        || die "VLAN_E2E_EXTRA_VALUES_FILE must name an existing regular file"
+    [[ "$(stat -c '%a' "$VLAN_E2E_EXTRA_VALUES_FILE")" == 600 ]] \
+        || die "VLAN_E2E_EXTRA_VALUES_FILE must be readable only by its owner (mode 0600)"
+    OVERLAY_ARGS+=" -f ${VLAN_E2E_EXTRA_VALUES_FILE}"
+fi
 CLUSTER_DOMAIN="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')"
 [[ -n "$CLUSTER_DOMAIN" ]] || die "Could not read the OpenShift cluster domain"
 OIDC_ISSUER_URL="https://keycloak-keycloak.${CLUSTER_DOMAIN}/realms/osac"
 # The BMaaS suite needs the same published provisioning templates as CI.
-EXTRA_HELM_ARGS="-f ${OVERLAY_FILE} --set-string aap.bootstrap.image=${AAP_IMAGE} --set-string aap.configAsCode.eeImage=${AAP_IMAGE} --set-string aap.configAsCode.projectGitUri=${AAP_PROJECT_GIT_URI} --set-string aap.configAsCode.projectGitBranch=${AAP_PROJECT_GIT_BRANCH} --set-string operator.image.repository=${OPERATOR_IMAGE_REPOSITORY} --set-string operator.image.tag=${OPERATOR_IMAGE_TAG} --set-string service.images.service.repository=${FULFILLMENT_IMAGE_REPOSITORY} --set-string service.images.service.tag=${FULFILLMENT_IMAGE_TAG} --set-string bmf.image.repository=${BMF_IMAGE_REPOSITORY} --set-string bmf.image.tag=${BMF_IMAGE_TAG} --set service.eventPublisher.enabled=true --set aap.instanceGroups.publishTemplates.enabled=true"
+EXTRA_HELM_ARGS="${OVERLAY_ARGS} --set-string aap.bootstrap.image=${AAP_IMAGE} --set-string aap.configAsCode.eeImage=${AAP_IMAGE} --set-string aap.configAsCode.projectGitUri=${AAP_PROJECT_GIT_URI} --set-string aap.configAsCode.projectGitBranch=${AAP_PROJECT_GIT_BRANCH} --set-string operator.image.repository=${OPERATOR_IMAGE_REPOSITORY} --set-string operator.image.tag=${OPERATOR_IMAGE_TAG} --set-string service.images.service.repository=${FULFILLMENT_IMAGE_REPOSITORY} --set-string service.images.service.tag=${FULFILLMENT_IMAGE_TAG} --set-string bmf.image.repository=${BMF_IMAGE_REPOSITORY} --set-string bmf.image.tag=${BMF_IMAGE_TAG} --set service.eventPublisher.enabled=true --set aap.instanceGroups.publishTemplates.enabled=true"
 INFRA_HELM_ARGS=""
 if [[ "$VLAN_E2E_TAKE_OWNERSHIP" == true ]]; then
     EXTRA_HELM_ARGS+=" --take-ownership"
@@ -7259,31 +7329,65 @@ if [[ "$VLAN_E2E_TAKE_OWNERSHIP" == true ]]; then
 fi
 EXISTING_OSAC_RELEASE="$(helm list -n "$OSAC_NAMESPACE" --filter '^osac$' --short)"
 PREVIOUS_DEPLOYMENT_SETTINGS="{}"
-EXPECTED_DEPLOYMENT_SETTINGS="$(jq -ncS \
-    --arg ee "$AAP_IMAGE" \
-    --arg project_uri "$AAP_PROJECT_GIT_URI" \
-    --arg project_branch "$AAP_PROJECT_GIT_BRANCH" \
-    --arg operator_repository "$OPERATOR_IMAGE_REPOSITORY" \
-    --arg operator_tag "$OPERATOR_IMAGE_TAG" \
-    --arg fulfillment_repository "$FULFILLMENT_IMAGE_REPOSITORY" \
-    --arg fulfillment_tag "$FULFILLMENT_IMAGE_TAG" \
-    --arg bmf_repository "$BMF_IMAGE_REPOSITORY" \
-    --arg bmf_tag "$BMF_IMAGE_TAG" \
-    --arg state_file "$AGENTLESS_NET_STATE_FILE" \
-    '{aap:{bootstrapImage:$ee,eeImage:$ee,projectGitUri:$project_uri,projectGitBranch:$project_branch,
-        publishTemplatesEnabled:true,
-        stateFile:$state_file},
-      operator:{image:{repository:$operator_repository,tag:$operator_tag}},
-      fulfillment:{image:{repository:$fulfillment_repository,tag:$fulfillment_tag}},
-      bmf:{image:{repository:$bmf_repository,tag:$bmf_tag},replicaCount:1,
-        metal3Enabled:true,metal3Namespace:"host-inventory"},
-      service:{eventPublisherEnabled:true,caasEnabled:false,vmaasEnabled:false,bmaasEnabled:true},
-      networking:{fabricManager:"agentless_net",k8sManager:"",
-        addressPlan:{overlay:0,fabric:1,lbVip:0}}}')"
 OSAC_DEPLOYMENT_NEEDED=true
+if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+    EXPECTED_DEPLOYMENT_SETTINGS="$(jq -ncS \
+        --arg ee "$AAP_IMAGE" \
+        --arg project_uri "$AAP_PROJECT_GIT_URI" \
+        --arg project_branch "$AAP_PROJECT_GIT_BRANCH" \
+        --arg operator_repository "$OPERATOR_IMAGE_REPOSITORY" \
+        --arg operator_tag "$OPERATOR_IMAGE_TAG" \
+        --arg fulfillment_repository "$FULFILLMENT_IMAGE_REPOSITORY" \
+        --arg fulfillment_tag "$FULFILLMENT_IMAGE_TAG" \
+        --arg bmf_repository "$BMF_IMAGE_REPOSITORY" \
+        --arg bmf_tag "$BMF_IMAGE_TAG" \
+        --arg state_file "$AGENTLESS_NET_STATE_FILE" \
+        '{aap:{bootstrapImage:$ee,eeImage:$ee,projectGitUri:$project_uri,projectGitBranch:$project_branch,
+            publishTemplatesEnabled:true,
+            stateFile:$state_file},
+          operator:{image:{repository:$operator_repository,tag:$operator_tag}},
+          fulfillment:{image:{repository:$fulfillment_repository,tag:$fulfillment_tag}},
+          bmf:{image:{repository:$bmf_repository,tag:$bmf_tag},replicaCount:1,
+            metal3Enabled:true,metal3Namespace:"host-inventory"},
+          service:{eventPublisherEnabled:true,caasEnabled:true,vmaasEnabled:false,bmaasEnabled:true},
+          networking:{fabricManager:"agentless_net",k8sManager:"",provisioningEnabled:true,
+            addressPlan:{overlay:0,fabric:0.75,lbVip:0.25}}}')"
+else
+    EXPECTED_DEPLOYMENT_SETTINGS="$(jq -ncS \
+        --arg ee "$AAP_IMAGE" \
+        --arg project_uri "$AAP_PROJECT_GIT_URI" \
+        --arg project_branch "$AAP_PROJECT_GIT_BRANCH" \
+        --arg operator_repository "$OPERATOR_IMAGE_REPOSITORY" \
+        --arg operator_tag "$OPERATOR_IMAGE_TAG" \
+        --arg fulfillment_repository "$FULFILLMENT_IMAGE_REPOSITORY" \
+        --arg fulfillment_tag "$FULFILLMENT_IMAGE_TAG" \
+        --arg bmf_repository "$BMF_IMAGE_REPOSITORY" \
+        --arg bmf_tag "$BMF_IMAGE_TAG" \
+        --arg state_file "$AGENTLESS_NET_STATE_FILE" \
+        '{aap:{bootstrapImage:$ee,eeImage:$ee,projectGitUri:$project_uri,projectGitBranch:$project_branch,
+            publishTemplatesEnabled:true,
+            stateFile:$state_file},
+          operator:{image:{repository:$operator_repository,tag:$operator_tag}},
+          fulfillment:{image:{repository:$fulfillment_repository,tag:$fulfillment_tag}},
+          bmf:{image:{repository:$bmf_repository,tag:$bmf_tag},replicaCount:1,
+            metal3Enabled:true,metal3Namespace:"host-inventory"},
+          service:{eventPublisherEnabled:true,caasEnabled:false,vmaasEnabled:false,bmaasEnabled:true},
+          networking:{fabricManager:"agentless_net",k8sManager:"",provisioningEnabled:true,
+            addressPlan:{overlay:0,fabric:1,lbVip:0}}}')"
+fi
 if [[ -n "$EXISTING_OSAC_RELEASE" ]]; then
     PREVIOUS_DEPLOYMENT_SETTINGS="$(deployment_settings)" \
         || die "Could not capture the existing AAP and networking values"
+    if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+        # The installed NetworkClass address plan is immutable. Converting a
+        # BMaaS-only lab in place would leave CaaS without a guest ingress
+        # range, so refuse and require a lab installed for CaaS.
+        jq -e '(.service.caasEnabled == true)
+            and (.networking.provisioningEnabled == true)
+            and ((.networking.addressPlan.lbVip // 0) > 0)' \
+            <<<"$PREVIOUS_DEPLOYMENT_SETTINGS" >/dev/null \
+            || die "The existing OSAC release in ${OSAC_NAMESPACE} is not a CaaS lab (CaaS disabled, provider networking disabled, or no guest VIP range); refusing to convert it in place. Install into a fresh lab or uninstall it first."
+    fi
     if [[ "$OSAC_INSTALL_MODE" == auto ]] \
         && [[ "$(jq -cS . <<<"$PREVIOUS_DEPLOYMENT_SETTINGS")" == "$EXPECTED_DEPLOYMENT_SETTINGS" ]]; then
         OSAC_DEPLOYMENT_NEEDED=false
@@ -7320,10 +7424,19 @@ elif [[ -n "$EXISTING_OSAC_RELEASE" || "$OSAC_INSTALL_MODE" == upgrade ]]; then
     # Skip the existing config-as-code hook on upgrades: AAP rejects the
     # pre-existing cluster-fulfillment-ig Secret volume. Phase 4 syncs the
     # project and EE directly through the Controller API.
+    upgrade_values_args=(--values "$UPGRADE_VALUES_FILE")
+    if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+        upgrade_values_args+=(--values "$CAAS_VALUES_FILE")
+    else
+        upgrade_values_args+=(--values "$OVERLAY_FILE")
+    fi
+    if [[ -n "$VLAN_E2E_EXTRA_VALUES_FILE" ]]; then
+        upgrade_values_args+=(--values "$VLAN_E2E_EXTRA_VALUES_FILE")
+    fi
     helm upgrade osac "${INSTALLER_DIR}/charts/osac" \
         --namespace "$OSAC_NAMESPACE" \
         --reset-values \
-        --values "$UPGRADE_VALUES_FILE" \
+        "${upgrade_values_args[@]}" \
         --set aap.bootstrap.enabled=false \
         --set service.eventPublisher.enabled=true \
         --set aap.instanceGroups.publishTemplates.enabled=true \
@@ -7338,7 +7451,6 @@ elif [[ -n "$EXISTING_OSAC_RELEASE" || "$OSAC_INSTALL_MODE" == upgrade ]]; then
         --set-string "bmf.image.repository=${BMF_IMAGE_REPOSITORY}" \
         --set-string "bmf.image.tag=${BMF_IMAGE_TAG}" \
         --set-string "ui.auth.oidcIssuerURL=${OIDC_ISSUER_URL}" \
-        --values "$OVERLAY_FILE" \
         --wait --timeout 40m
 else
     info "Refreshing local umbrella-chart dependencies from this checkout..."
@@ -7441,7 +7553,7 @@ seed_quota_defaults \
     network.virtual_networks \
     images.count \
     caas.control_planes \
-    bare_metal.instances.ci-worker-bm \
+    "bare_metal.instances.${CAAS_WORKER_INSTANCE_TYPE}" \
     || die "Could not seed the E2E quota defaults"
 ensure_osac_tenant
 "$CLI_BIN" --config "$CLI_CONFIG_DIR" --tenant "$OSAC_TENANT" tenant "$OSAC_TENANT"
