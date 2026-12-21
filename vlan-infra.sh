@@ -86,6 +86,37 @@ CAAS_WORKER_INSTANCE_TYPE="${CAAS_WORKER_INSTANCE_TYPE:-ci-worker-bm}"
 # settings and credentials that must not live in Git.
 VLAN_E2E_EXTRA_VALUES_FILE="${VLAN_E2E_EXTRA_VALUES_FILE:-}"
 
+# Dedicated fabric-facing path. The management network remains br-agentles;
+# the fabric default VLAN is attached to the hub through this L2-only host
+# bridge and leaf-1 swp4. These addresses deliberately stay outside the tenant
+# address plan, the AgentlessNet transit pool, and the ExternalIP pool.
+FABRIC_BRIDGE="${FABRIC_BRIDGE:-br-osac-fabric}"
+FABRIC_BRIDGE_OWNER_ALIAS="${FABRIC_BRIDGE_OWNER_ALIAS:-osac-agentless-fabric}"
+FABRIC_HUB_HOST_LINK="${FABRIC_HUB_HOST_LINK:-leaf1-swp4}"
+FABRIC_HUB_SWITCH="${FABRIC_HUB_SWITCH:-${CONTAINERLAB_PREFIX}-leaf-1}"
+FABRIC_HUB_SWITCH_PORT="${FABRIC_HUB_SWITCH_PORT:-swp4}"
+FABRIC_SUBNET="${FABRIC_SUBNET:-192.168.184.0/24}"
+FABRIC_HUB_ADDRESS="${FABRIC_HUB_ADDRESS:-192.168.184.10}"
+FABRIC_NETNODE_ADDRESS="${FABRIC_NETNODE_ADDRESS:-192.168.184.2}"
+FABRIC_HUB_MAC="${FABRIC_HUB_MAC:-52:54:00:fa:00:10}"
+FABRIC_METALLB_RANGE="${FABRIC_METALLB_RANGE:-192.168.184.240-192.168.184.250}"
+FABRIC_HUB_INTERFACE=""
+FABRIC_WORKER_BOOT_MAC="${FABRIC_WORKER_BOOT_MAC:-52:54:00:bb:cc:ab}"
+FABRIC_DNS_SERVER="${FABRIC_DNS_SERVER:-${FABRIC_NETNODE_ADDRESS}}"
+FABRIC_PROVISIONING_DHCP_RANGE="${FABRIC_PROVISIONING_DHCP_RANGE:-192.168.184.20,192.168.184.239}"
+FABRIC_DNS_PID_FILE="/run/osac-fabric-dnsmasq.pid"
+FABRIC_DNS_LOG_FILE="/run/osac-fabric-dnsmasq.log"
+FABRIC_DNS_LEASE_FILE="/run/osac-fabric-dhcp.leases"
+FABRIC_DNSMASQ_OWNER="# OSAC AgentlessNet fabric default VLAN DNS/DHCP"
+FABRIC_EXTERNAL_SUBNETS=(10.200.0.0/16 198.18.0.0/24 192.0.2.0/24)
+LAB_EDGE_NETWORK="${LAB_EDGE_NETWORK:-agentless-lab-edge}"
+LAB_EDGE_SUBNET="${LAB_EDGE_SUBNET:-192.168.186.0/24}"
+LAB_EDGE_GATEWAY="${LAB_EDGE_GATEWAY:-192.168.186.1}"
+LAB_EDGE_ROUTER_ADDRESS="${LAB_EDGE_ROUTER_ADDRESS:-192.168.186.40}"
+LAB_EDGE_ROUTER_INTERFACE="${LAB_EDGE_ROUTER_INTERFACE:-eth2}"
+LAB_EDGE_BRIDGE="${LAB_EDGE_BRIDGE:-br-lab-edge}"
+MGMT_NODE_NAME=""
+
 resolve_runtime_source() {
     local repo="$1" implementation_branch="$2" source_commit
     source_commit="$(git -C "$repo" rev-parse --verify \
@@ -486,6 +517,447 @@ print(gateway, network, prefix, ",".join(ranges))
     read -r MGMT_GW MGMT_CIDR MGMT_PREFIX MGMT_DHCP_RANGES <<<"$network_info"
     [[ -n "$MGMT_BRIDGE" && -n "$MGMT_PREFIX" ]] \
         || die "The SNO libvirt management bridge configuration is incomplete"
+}
+
+resolve_fabric_network() {
+    local overlap address
+    [[ -n "$MGMT_BRIDGE" && -n "$MGMT_CIDR" ]] \
+        || die "resolve_mgmt_network must run before resolve_fabric_network"
+    [[ "$FABRIC_BRIDGE" != "$MGMT_BRIDGE" ]] \
+        || die "The fabric bridge must be independent of the management bridge ${MGMT_BRIDGE}"
+    [[ "$FABRIC_BRIDGE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
+        || die "FABRIC_BRIDGE must be a Linux bridge name of at most 15 characters"
+    overlap="$(python3 - "$FABRIC_SUBNET" "$MGMT_CIDR" <<'PY'
+import ipaddress
+import sys
+fabric = ipaddress.ip_network(sys.argv[1], strict=True)
+mgmt = ipaddress.ip_network(sys.argv[2], strict=False)
+if fabric.prefixlen != 24:
+    raise SystemExit(1)
+if fabric.overlaps(mgmt):
+    raise SystemExit(1)
+PY
+)" || die "FABRIC_SUBNET ${FABRIC_SUBNET} must be a /24 outside the management subnet ${MGMT_CIDR}"
+    for address in "$FABRIC_NETNODE_ADDRESS" "$FABRIC_HUB_ADDRESS" "$FABRIC_DNS_SERVER"; do
+        python3 - "$FABRIC_SUBNET" "$address" <<'PY' \
+            || die "Fabric address ${address} is not a usable host address in ${FABRIC_SUBNET}"
+import ipaddress
+import sys
+network = ipaddress.ip_network(sys.argv[1], strict=True)
+address = ipaddress.ip_address(sys.argv[2])
+if address not in network or address in (network.network_address, network.broadcast_address):
+    raise SystemExit(1)
+PY
+    done
+    if ip link show "$FABRIC_BRIDGE" >/dev/null 2>&1; then
+        local alias_addresses
+        alias_addresses="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)"
+        if [[ -n "$alias_addresses" ]]; then
+            die "Host fabric bridge ${FABRIC_BRIDGE} must remain L2-only without a host IP address"
+        fi
+        local owner
+        owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
+        [[ -z "$owner" || "$owner" == "$FABRIC_BRIDGE_OWNER_ALIAS" ]] \
+            || die "Host bridge ${FABRIC_BRIDGE} belongs to another owner (${owner})"
+    fi
+    if ip link show "$FABRIC_HUB_HOST_LINK" >/dev/null 2>&1; then
+        local master
+        master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
+        [[ -z "$master" || "$master" == "$FABRIC_BRIDGE" ]] \
+            || die "Host link ${FABRIC_HUB_HOST_LINK} already belongs to bridge ${master}"
+    else
+        die "Fabric switch host link ${FABRIC_HUB_HOST_LINK} is missing; deploy the Containerlab topology first"
+    fi
+    virsh dominfo "$MGMT_VM_NAME" >/dev/null 2>&1 \
+        || die "The SNO VM ${MGMT_VM_NAME} is missing"
+}
+
+hub_node_exec() {
+    [[ -n "$MGMT_NODE_NAME" ]] \
+        || MGMT_NODE_NAME="$(oc get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)" \
+        || die "Could not resolve the hub node name"
+    [[ -n "$MGMT_NODE_NAME" ]] || die "The hub node name is empty"
+    oc debug "node/${MGMT_NODE_NAME}" -- chroot /host "$@" 2>/dev/null
+}
+
+ensure_host_fabric_bridge() {
+    local owner master
+    if ! ip link show "$FABRIC_BRIDGE" >/dev/null 2>&1; then
+        info "Creating the isolated L2 fabric bridge ${FABRIC_BRIDGE}..."
+        sudo ip link add "$FABRIC_BRIDGE" type bridge \
+            || die "Could not create the host fabric bridge ${FABRIC_BRIDGE}"
+        sudo ip link set dev "$FABRIC_BRIDGE" alias "$FABRIC_BRIDGE_OWNER_ALIAS" \
+            || die "Could not mark ownership of the host fabric bridge ${FABRIC_BRIDGE}"
+    fi
+    owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
+    if [[ -z "$owner" ]]; then
+        [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
+            || die "Refusing to claim host bridge ${FABRIC_BRIDGE} that already has an IPv4 address"
+        sudo ip link set dev "$FABRIC_BRIDGE" alias "$FABRIC_BRIDGE_OWNER_ALIAS" \
+            || die "Could not mark ownership of the host fabric bridge ${FABRIC_BRIDGE}"
+    elif [[ "$owner" != "$FABRIC_BRIDGE_OWNER_ALIAS" ]]; then
+        die "Refusing to use host fabric bridge ${FABRIC_BRIDGE} with unexpected owner ${owner}"
+    fi
+    [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
+        || die "Host fabric bridge ${FABRIC_BRIDGE} must not have an IPv4 address"
+    sudo ip link set dev "$FABRIC_BRIDGE" mtu 1500
+    sudo ip link set dev "$FABRIC_BRIDGE" up
+    master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
+    if [[ -z "$master" ]]; then
+        sudo ip link set "$FABRIC_HUB_HOST_LINK" master "$FABRIC_BRIDGE" \
+            || die "Could not connect ${FABRIC_HUB_HOST_LINK} to ${FABRIC_BRIDGE}"
+    elif [[ "$master" != "$FABRIC_BRIDGE" ]]; then
+        die "Host link ${FABRIC_HUB_HOST_LINK} belongs to another bridge ${master}"
+    fi
+    sudo ip link set dev "$FABRIC_HUB_HOST_LINK" mtu 1500
+    sudo ip link set dev "$FABRIC_HUB_HOST_LINK" up
+    if [[ "$(sysctl -n net.bridge.bridge-nf-call-iptables 2>/dev/null || printf 0)" == 1 ]]; then
+        local direction
+        for direction in --physdev-in --physdev-out; do
+            sudo iptables -C FORWARD -m physdev --physdev-is-bridged \
+                "$direction" "$FABRIC_HUB_HOST_LINK" -j ACCEPT >/dev/null 2>&1 \
+                || sudo iptables -I FORWARD 1 -m physdev --physdev-is-bridged \
+                    "$direction" "$FABRIC_HUB_HOST_LINK" -j ACCEPT \
+                || die "Could not allow bridged fabric frames on ${FABRIC_HUB_HOST_LINK}"
+        done
+    fi
+}
+
+ensure_hub_fabric_attachment() {
+    local attached_bridge routes route_spec target
+    local -a route_specs=()
+    attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
+        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac { print $3; exit }')"
+    if [[ -n "$attached_bridge" && "$attached_bridge" != "$FABRIC_BRIDGE" ]]; then
+        die "Hub interface ${FABRIC_HUB_MAC} is already attached to ${attached_bridge}; expected ${FABRIC_BRIDGE}"
+    fi
+    if [[ -z "$attached_bridge" ]]; then
+        if virsh domiflist "$MGMT_VM_NAME" \
+            | awk -v bridge="$FABRIC_BRIDGE" '$3 == bridge { found = 1 } END { exit !found }'; then
+            die "Hub already has an unowned interface on ${FABRIC_BRIDGE}"
+        fi
+        info "Attaching a fabric-facing NIC on ${FABRIC_BRIDGE} to the hub..."
+        virsh attach-interface --domain "$MGMT_VM_NAME" --type bridge \
+            --source "$FABRIC_BRIDGE" --model virtio --mac "$FABRIC_HUB_MAC" \
+            --config --live >/dev/null \
+            || die "Could not attach the fabric-facing NIC to ${MGMT_VM_NAME}"
+    fi
+    for target in "${FABRIC_EXTERNAL_SUBNETS[@]}"; do
+        route_specs+=("${target} ${FABRIC_NETNODE_ADDRESS}")
+    done
+    routes="$(IFS=,; printf '%s' "${route_specs[*]}")"
+    FABRIC_HUB_INTERFACE="$(hub_node_exec sh -c '
+set -eu
+mac="$1"
+address="$2"
+gateway="$3"
+routes="$4"
+mgmt_cidr="$5"
+dev=""
+for attempt in 1 2 3 4 5; do
+  dev="$(ip -o link show | awk -v mac="$mac" "tolower(\$0) ~ (\"link/ether \" tolower(mac) \" \") {sub(/:$/, \"\", \$2); print \$2; exit}")"
+  [ -n "$dev" ] && break
+  sleep 1
+done
+[ -n "$dev" ] || { echo "hub fabric NIC ${mac} was not found inside the hub" >&2; exit 1; }
+con="osac-fabric-${dev}"
+if ! nmcli -t -f NAME connection show | grep -Fxq "$con"; then
+  active="$(nmcli -t -f DEVICE,NAME connection show --active | awk -F: -v d="$dev" "\$1 == d { print \$2; exit }")"
+  if [ -n "$active" ]; then
+    method="$(nmcli -g ipv4.method connection show "$active" 2>/dev/null || true)"
+    if [ "$method" = manual ]; then
+      echo "hub fabric device ${dev} already uses foreign manual connection ${active}" >&2
+      exit 1
+    fi
+  fi
+  nmcli connection add type ethernet ifname "$dev" con-name "$con" \
+    ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.never-default yes ipv6.method disabled \
+    ipv4.routes "$routes" >/dev/null
+else
+  nmcli connection modify "$con" connection.interface-name "$dev" \
+    ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.never-default yes ipv6.method disabled \
+    ipv4.routes "$routes" >/dev/null
+fi
+nmcli connection up "$con" >/dev/null
+ip -o -4 addr show dev "$dev" | grep -Fqw "${address}/24"
+if ip route show default | grep -q "dev ${dev}"; then
+  echo "hub default route unexpectedly uses fabric interface ${dev}" >&2
+  exit 1
+fi
+for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
+  ip route get "$target" | grep -q "dev ${dev}" || {
+    echo "hub route to ${target} does not use fabric interface ${dev}" >&2
+    exit 1
+  }
+done
+for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
+  ip route get "$target" | grep -q "via ${gateway}" || {
+    echo "hub route to ${target} does not use fabric gateway ${gateway}" >&2
+    exit 1
+  }
+done
+for direction in "-i ${dev} -o br-ex" "-i br-ex -o ${dev}"; do
+  # shellcheck disable=SC2086
+  iptables -C FORWARD ${direction} -j DROP >/dev/null 2>&1 || {
+    # shellcheck disable=SC2086
+    iptables -I FORWARD 1 ${direction} -j DROP
+  }
+done
+iptables -C INPUT -i "$dev" -d "$mgmt_cidr" -j DROP >/dev/null 2>&1 || \
+  iptables -I INPUT 1 -i "$dev" -d "$mgmt_cidr" -j DROP
+printf "%s\n" "$dev"
+' sh "$FABRIC_HUB_MAC" "$FABRIC_HUB_ADDRESS" "$FABRIC_NETNODE_ADDRESS" "$routes" "$MGMT_CIDR")" \
+        || die "Could not configure the hub fabric-facing network path"
+    [[ "$FABRIC_HUB_INTERFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
+        || die "Could not determine the hub fabric interface name: ${FABRIC_HUB_INTERFACE:-empty}"
+    info "Hub fabric path ready on ${FABRIC_HUB_INTERFACE} (${FABRIC_HUB_ADDRESS}/24 via ${FABRIC_NETNODE_ADDRESS})."
+}
+
+ensure_lab_metallb_fabric_endpoint() {
+    [[ -n "$FABRIC_HUB_INTERFACE" ]] \
+        || die "The hub fabric interface is not resolved before configuring MetalLB"
+    python3 - "$FABRIC_SUBNET" "$FABRIC_METALLB_RANGE" <<'PY' \
+        || die "FABRIC_METALLB_RANGE ${FABRIC_METALLB_RANGE} is not inside ${FABRIC_SUBNET}"
+import ipaddress
+import sys
+network = ipaddress.ip_network(sys.argv[1], strict=True)
+start, end = sys.argv[2].split("-", 1)
+first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
+if first not in network or last not in network or first > last:
+    raise SystemExit(1)
+PY
+    if ! oc get crd ipaddresspools.metallb.io >/dev/null 2>&1 \
+        || ! oc -n metallb-system get ipaddresspool caas-address-pool >/dev/null 2>&1; then
+        if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
+            die "The CaaS lab requires the MetalLB caas-address-pool"
+        fi
+        info "MetalLB caas-address-pool is absent in this profile; skipping fabric VIP configuration."
+        return 0
+    fi
+    oc -n metallb-system patch ipaddresspool caas-address-pool --type=merge \
+        -p "{\"spec\":{\"addresses\":[\"${FABRIC_METALLB_RANGE}\"]}}" >/dev/null \
+        || die "Could not place the MetalLB address pool on fabric ${FABRIC_SUBNET}"
+    oc -n metallb-system patch l2advertisement caas-l2-advertisement --type=merge \
+        -p "{\"spec\":{\"interfaces\":[\"${FABRIC_HUB_INTERFACE}\"],\"ipAddressPools\":[\"caas-address-pool\"]}}" >/dev/null \
+        || die "Could not bind the MetalLB L2 advertisement to fabric interface ${FABRIC_HUB_INTERFACE}"
+    oc -n metallb-system get ipaddresspool caas-address-pool -o json \
+        | jq -e --arg range "$FABRIC_METALLB_RANGE" '.spec.addresses == [$range]' >/dev/null \
+        || die "MetalLB caas-address-pool did not retain the fabric range ${FABRIC_METALLB_RANGE}"
+    oc -n metallb-system get l2advertisement caas-l2-advertisement -o json \
+        | jq -e --arg iface "$FABRIC_HUB_INTERFACE" \
+            '.spec.interfaces == [$iface] and .spec.ipAddressPools == ["caas-address-pool"]' >/dev/null \
+        || die "MetalLB L2 advertisement did not retain fabric interface ${FABRIC_HUB_INTERFACE}"
+    info "MetalLB address pool ${FABRIC_METALLB_RANGE} is advertised on ${FABRIC_HUB_INTERFACE}."
+}
+
+ensure_netnode_fabric_default_vlan() {
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+set -eu
+eth="$1"
+address="$2"
+gateway="$3"
+mgmt_gateway="$4"
+peer_address="$5"
+client_address="$6"
+ip link set "$eth" mtu 1500
+if ! ip -o -4 addr show dev "$eth" | grep -Fqw "${address}/24"; then
+  ip addr add "${address}/24" dev "$eth"
+fi
+while read -r line; do
+  case "$line" in
+    "default via ${mgmt_gateway} dev eth0"*)
+      ip route del default via "$mgmt_gateway" dev eth0 || true;;
+  esac
+done < <(ip route show default)
+if ! ip -o -4 addr show dev eth2 | grep -Fqw "${peer_address}/30"; then
+  ip addr add "${peer_address}/30" dev eth2
+fi
+ip route replace default via "$client_address" dev eth2
+' sh eth1 "$FABRIC_NETNODE_ADDRESS" "$FABRIC_HUB_ADDRESS" "$MGMT_GW" \
+        192.0.2.1 192.0.2.2 \
+        || die "Could not configure the net-node fabric default VLAN path"
+}
+
+ensure_netnode_isolation() {
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+set -eu
+mgmt_cidr="$1"
+for iface in eth1 eth2 "osacvn+"; do
+  iptables -C INPUT -i "$iface" -d "$mgmt_cidr" -j DROP >/dev/null 2>&1 || \
+    iptables -I INPUT 1 -i "$iface" -d "$mgmt_cidr" -j DROP
+done
+iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1 || \
+  iptables -I FORWARD 1 -i eth0 ! -o eth0 -j DROP
+iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1 || \
+  iptables -I FORWARD 1 ! -i eth0 -o eth0 -j DROP
+' sh "$MGMT_CIDR" \
+        || die "Could not install the net-node management/fabric isolation rules"
+}
+
+ensure_upstream_router_edge_and_isolation() {
+    local net_info router_pid edge_if edge_interface ipv4 route route_spec
+    if ! docker network inspect "$LAB_EDGE_NETWORK" >/dev/null 2>&1; then
+        info "Creating the isolated lab-edge network ${LAB_EDGE_NETWORK}..."
+        docker network create --driver bridge --subnet "$LAB_EDGE_SUBNET" \
+            --gateway "$LAB_EDGE_GATEWAY" \
+            --opt "com.docker.network.bridge.name=${LAB_EDGE_BRIDGE}" \
+            "$LAB_EDGE_NETWORK" >/dev/null \
+            || die "Could not create the isolated lab-edge network ${LAB_EDGE_NETWORK}"
+    fi
+    net_info="$(docker network inspect "$LAB_EDGE_NETWORK" \
+        | jq -r '.[0] | [.IPAM.Config[0].Subnet, .IPAM.Config[0].Gateway, .Options["com.docker.network.bridge.name"]] | @tsv')"
+    [[ "$net_info" == "${LAB_EDGE_SUBNET}"$'\t'"${LAB_EDGE_GATEWAY}"$'\t'"${LAB_EDGE_BRIDGE}" ]] \
+        || die "Docker network ${LAB_EDGE_NETWORK} does not match the expected lab-edge configuration: ${net_info}"
+    ipv4="$(docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" ip -o -4 addr show 2>/dev/null \
+        | awk -v ip="$LAB_EDGE_ROUTER_ADDRESS" '$4 ~ ("^" ip "/") { print $2; exit }')"
+    if [[ -z "$ipv4" ]]; then
+        docker network connect --driver-opt "com.docker.network.endpoint.ifname=${LAB_EDGE_ROUTER_INTERFACE}" \
+            --ip "$LAB_EDGE_ROUTER_ADDRESS" "$LAB_EDGE_NETWORK" \
+            "$CONTAINERLAB_UPSTREAM_ROUTER" >/dev/null \
+            || die "Could not attach the upstream router to ${LAB_EDGE_NETWORK}"
+        ipv4="$LAB_EDGE_ROUTER_INTERFACE"
+    fi
+    edge_if="$ipv4"
+    docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" sh -c '
+set -eu
+edge_if="$1"
+gateway="$2"
+peer_address="$3"
+node_address="$4"
+pool_cidr="$5"
+ip link set "$edge_if" mtu 1500 2>/dev/null || true
+ip addr add "${peer_address}/30" dev eth1 2>/dev/null || true
+ip route replace default via "$gateway" dev "$edge_if"
+ip route replace "$pool_cidr" via "$node_address" dev eth1
+' sh "$edge_if" "$LAB_EDGE_GATEWAY" 192.0.2.2 192.0.2.1 198.18.0.0/24 \
+        || die "Could not configure the upstream-router fabric/edge routing"
+    route="$(ip route show 192.0.2.0/30 2>/dev/null || true)"
+    if [[ -n "$route" && "$route" != *"via ${LAB_EDGE_ROUTER_ADDRESS} dev ${LAB_EDGE_BRIDGE}"* ]]; then
+        die "Refusing to replace unexpected host route for 192.0.2.0/30: ${route}"
+    fi
+    if [[ -z "$route" ]]; then
+        sudo ip route add 192.0.2.0/30 via "$LAB_EDGE_ROUTER_ADDRESS" dev "$LAB_EDGE_BRIDGE" \
+            || die "Could not route the fabric probe link via the lab-edge router"
+    fi
+    route="$(ip route show 198.18.0.0/24 2>/dev/null || true)"
+    if [[ -n "$route" && "$route" != *"via ${LAB_EDGE_ROUTER_ADDRESS} dev ${LAB_EDGE_BRIDGE}"* ]]; then
+        die "Refusing to replace unexpected host route for 198.18.0.0/24: ${route}"
+    fi
+    if [[ -z "$route" ]]; then
+        sudo ip route add 198.18.0.0/24 via "$LAB_EDGE_ROUTER_ADDRESS" dev "$LAB_EDGE_BRIDGE" \
+            || die "Could not route the ExternalIP pool via the lab-edge router"
+    fi
+    for route_spec in 192.0.2.0/30 198.18.0.0/24; do
+        sudo iptables -t nat -C POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE >/dev/null 2>&1 \
+            || sudo iptables -t nat -A POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE \
+            || die "Could not install the outer lab-edge NAT for ${route_spec}"
+    done
+    router_pid="$(docker inspect -f '{{.State.Pid}}' "$CONTAINERLAB_UPSTREAM_ROUTER")" \
+        || die "Could not resolve the upstream-router network namespace"
+    [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] \
+        || die "The upstream-router namespace PID is invalid"
+    if ! sudo nsenter -t "$router_pid" -n iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1; then
+        sudo nsenter -t "$router_pid" -n iptables -I FORWARD 1 -i eth0 ! -o eth0 -j DROP \
+            || die "Could not isolate upstream-router management forwarding"
+    fi
+    if ! sudo nsenter -t "$router_pid" -n iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1; then
+        sudo nsenter -t "$router_pid" -n iptables -I FORWARD 1 ! -i eth0 -o eth0 -j DROP \
+            || die "Could not isolate upstream-router management forwarding"
+    fi
+    for edge_interface in eth1 eth2; do
+        if ! sudo nsenter -t "$router_pid" -n iptables -C INPUT -i "$edge_interface" -d "$MGMT_CIDR" -j DROP >/dev/null 2>&1; then
+            sudo nsenter -t "$router_pid" -n iptables -I INPUT 1 -i "$edge_interface" -d "$MGMT_CIDR" -j DROP \
+                || die "Could not isolate upstream-router management input on ${edge_interface}"
+        fi
+    done
+}
+
+ensure_fabric_provisioning_dns() {
+    local cluster_domain
+    cluster_domain="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')" \
+        || die "Could not read the hub cluster domain for fabric DNS"
+    [[ "$cluster_domain" =~ ^[A-Za-z0-9.-]+$ ]] \
+        || die "The hub cluster domain is invalid"
+    docker exec -i "$CONTAINERLAB_NET_NODE" sh -c '
+set -eu
+address="$1"
+dhcp_range="$2"
+pid_file="$3"
+lease_file="$4"
+log_file="$5"
+cluster_domain="$6"
+hub_address="$7"
+conf="/etc/agentless-net/fabric-default-dnsmasq.conf"
+mkdir -p /etc/agentless-net
+cat >"$conf" <<EOF
+# OSAC AgentlessNet fabric default VLAN DNS/DHCP
+port=53
+listen-address=${address}
+interface=eth1
+bind-interfaces
+no-hosts
+no-resolv
+server=127.0.0.11
+address=/.${cluster_domain}/${hub_address}
+dhcp-range=${dhcp_range},255.255.255.0,12h
+dhcp-option=option:router,${address}
+dhcp-option=option:dns-server,${address}
+dhcp-leasefile=${lease_file}
+pid-file=${pid_file}
+user=root
+cache-size=1000
+EOF
+chmod 0600 "$conf"
+if [ -f "$pid_file" ]; then
+  old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+  if [ -n "$old_pid" ] && tr "\0" " " <"/proc/${old_pid}/cmdline" 2>/dev/null | grep -Fq -- "--conf-file=${conf}"; then
+    if ! nslookup quay.io "$address" >/dev/null 2>&1; then
+      kill "$old_pid" 2>/dev/null || true
+      rm -f "$pid_file"
+    fi
+  else
+    rm -f "$pid_file"
+  fi
+fi
+' sh "$FABRIC_DNS_SERVER" "$FABRIC_PROVISIONING_DHCP_RANGE" \
+        "$FABRIC_DNS_PID_FILE" "$FABRIC_DNS_LEASE_FILE" "$FABRIC_DNS_LOG_FILE" \
+        "$cluster_domain" "$FABRIC_HUB_ADDRESS" \
+        || die "Could not render the lab fabric default VLAN DNS/DHCP configuration"
+    if ! docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+        'test -s "$1" && nslookup quay.io "$2" >/dev/null 2>&1' \
+        sh "$FABRIC_DNS_PID_FILE" "$FABRIC_DNS_SERVER" >/dev/null 2>&1; then
+        info "Starting the lab fabric default VLAN DNS/DHCP service on ${FABRIC_DNS_SERVER}..."
+        docker exec -d "$CONTAINERLAB_NET_NODE" dnsmasq --keep-in-foreground \
+            --conf-file=/etc/agentless-net/fabric-default-dnsmasq.conf \
+            >/dev/null 2>&1 \
+            || die "Could not start the lab fabric default VLAN DNS/DHCP service"
+        local attempt
+        for ((attempt = 1; attempt <= 15; attempt++)); do
+            if docker exec "$CONTAINERLAB_NET_NODE" nslookup quay.io "$FABRIC_DNS_SERVER" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+        docker exec "$CONTAINERLAB_NET_NODE" nslookup quay.io "$FABRIC_DNS_SERVER" >/dev/null 2>&1 \
+            || die "The lab fabric default VLAN DNS service did not answer on ${FABRIC_DNS_SERVER}:53"
+    fi
+    docker exec "$CONTAINERLAB_NET_NODE" nslookup \
+        "assisted-service-multicluster-engine.${cluster_domain}" "$FABRIC_DNS_SERVER" 2>/dev/null \
+        | grep -Fqw "$FABRIC_HUB_ADDRESS" \
+        || die "The lab fabric DNS service does not resolve hub Routes to ${FABRIC_HUB_ADDRESS}"
+}
+
+ensure_fabric_isolation() {
+    resolve_fabric_network
+    ensure_host_fabric_bridge
+    ensure_upstream_router_edge_and_isolation
+    ensure_netnode_fabric_default_vlan
+    ensure_netnode_isolation
+    ensure_hub_fabric_attachment
+    ensure_lab_metallb_fabric_endpoint
+    ensure_fabric_provisioning_dns
 }
 
 ensure_aap_ssh_key() {
@@ -1506,7 +1978,44 @@ if dynamic_bmaas_ports_path:
 bmaas_switch_ports = all_vars.get("agentless_net_bmaas_switch_ports", {})
 if not isinstance(bmaas_switch_ports, dict):
     raise SystemExit("AgentlessNet BMaaS switch-port inventory must be a mapping")
-claimed_ports = set()
+fabric_default_ports = all_vars.get("agentless_net_fabric_default_ports", {})
+if not isinstance(fabric_default_ports, dict):
+    raise SystemExit("AgentlessNet fabric default-port inventory must be a mapping")
+fabric_ports_claimed = set()
+for switch_name, ports in fabric_default_ports.items():
+    if switch_name not in switch_inventory_hosts:
+        raise SystemExit("AgentlessNet fabric default-port inventory references an unknown switch")
+    if not isinstance(ports, list) or not ports:
+        raise SystemExit("AgentlessNet fabric default-port inventory must list at least one port per switch")
+    if any(not isinstance(port, str) or not re.fullmatch(r"swp[0-9]+", port) for port in ports):
+        raise SystemExit("AgentlessNet fabric default ports must be Cumulus swp ports")
+    if len(set(ports)) != len(ports):
+        raise SystemExit("AgentlessNet fabric default ports must be unique per switch")
+    for port in ports:
+        if port in switch_inventory_hosts[switch_name]["trunk_ports"]:
+            raise SystemExit("AgentlessNet fabric default ports must not overlap declared Subnet trunks")
+        claim = (switch_name, port)
+        if claim in fabric_ports_claimed:
+            raise SystemExit("AgentlessNet fabric default ports must not be assigned more than once")
+        fabric_ports_claimed.add(claim)
+bmaas_ports_claimed = set()
+for switch_name, ports in bmaas_switch_ports.items():
+    if switch_name not in switch_inventory_hosts:
+        raise SystemExit("AgentlessNet BMaaS switch-port inventory references an unknown switch")
+    if not isinstance(ports, list):
+        raise SystemExit("AgentlessNet BMaaS switch-port inventory must be a mapping of port lists")
+    for port in ports:
+        if not isinstance(port, str) or not re.fullmatch(r"swp[0-9]+", port):
+            raise SystemExit("AgentlessNet BMaaS switch ports must be Cumulus swp ports")
+        if port in switch_inventory_hosts[switch_name]["trunk_ports"]:
+            raise SystemExit("AgentlessNet BMaaS switch ports must not overlap declared Subnet trunks")
+        claim = (switch_name, port)
+        if claim in fabric_ports_claimed:
+            raise SystemExit("AgentlessNet switch ports must not be assigned more than once")
+        if claim in bmaas_ports_claimed:
+            raise SystemExit("AgentlessNet BMaaS switch ports must be unique per switch")
+        bmaas_ports_claimed.add(claim)
+claimed_ports = set(fabric_ports_claimed)
 for host_name, interfaces in host_ports.items():
     if not isinstance(host_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", host_name):
         raise SystemExit("AgentlessNet BMI host mapping contains an invalid host name")
@@ -1538,6 +2047,7 @@ output = {
             },
             "agentless_net_host_ports": host_ports,
             "agentless_net_bmaas_switch_ports": bmaas_switch_ports,
+            "agentless_net_fabric_default_ports": fabric_default_ports,
         },
         "children": {
             "net_nodes": {
@@ -1601,10 +2111,15 @@ if original_inventory is not None and original_inventory.rstrip("\n") != expecte
         expected_children = expected_all["children"]
         old_net_nodes = old_children["net_nodes"]
         new_net_nodes = expected_children["net_nodes"]
+        runner_vars = (
+            "agentless_net_provisioning_network",
+            "agentless_net_host_ports",
+            "agentless_net_fabric_default_ports",
+        )
         expected_legacy_vars = {
             key: value
             for key, value in expected_all.get("vars", {}).items()
-            if key not in ("agentless_net_provisioning_network", "agentless_net_host_ports")
+            if key not in runner_vars
         }
         # The runner manages the provisioning network and host ports itself, so
         # an inventory it wrote earlier may already carry them. Compare only the
@@ -1612,17 +2127,35 @@ if original_inventory is not None and original_inventory.rstrip("\n") != expecte
         existing_legacy_vars = {
             key: value
             for key, value in existing_all.get("vars", {}).items()
-            if key not in ("agentless_net_provisioning_network", "agentless_net_host_ports")
+            if key not in runner_vars
         }
+        expected_switches = json.loads(json.dumps(expected_children["switches"]))
+        legacy_switches = json.loads(json.dumps(old_children.get("switches", {})))
+        legacy_switches_match = "switches" not in old_children
+        if not legacy_switches_match:
+            # The fabric-isolation topology move removed leaf-1 swp4 from the
+            # tenant trunk list; accept only that exact pre-isolation form.
+            legacy_hosts = legacy_switches.get("hosts", {})
+            expected_hosts = expected_switches.get("hosts", {})
+            leaf_one = "clab-agentless-net-lab-leaf-1"
+            normalized = json.loads(json.dumps(legacy_hosts))
+            if (
+                isinstance(legacy_hosts, dict)
+                and isinstance(expected_hosts, dict)
+                and leaf_one in normalized
+                and normalized[leaf_one].get("trunk_ports") == ["swp1", "swp3", "swp4"]
+                and expected_hosts.get(leaf_one, {}).get("trunk_ports") == ["swp1", "swp3"]
+            ):
+                normalized[leaf_one]["trunk_ports"] = ["swp1", "swp3"]
+            legacy_switches_match = (
+                {**legacy_switches, "hosts": normalized} == expected_switches
+            )
         safe_upgrade = (
             set(existing) == {"all"}
             and existing_legacy_vars == expected_legacy_vars
             and set(old_children) in ({"net_nodes"}, {"net_nodes", "switches"})
             and old_net_nodes == new_net_nodes
-            and (
-                "switches" not in old_children
-                or old_children["switches"] == expected_children["switches"]
-            )
+            and legacy_switches_match
         )
     except (AttributeError, KeyError, TypeError):
         safe_upgrade = False
@@ -6603,6 +7136,31 @@ bmaas_wire_host_link_to_switch_guest() {
     info "Wired the ${switch}/${switch_port} BMaaS link into guest port ${tap}."
 }
 
+ensure_worker_boot_nic_on_fabric() {
+    local vm="$1" current_source vm_state attach_flags=()
+    current_source="$(virsh domiflist "$vm" \
+        | awk -v mac="$FABRIC_WORKER_BOOT_MAC" '$5 == mac { print $3; exit }')"
+    if [[ "$current_source" == "$FABRIC_BRIDGE" ]]; then
+        return 0
+    fi
+    if [[ -n "$current_source" && "$current_source" != "$(virsh net-info "$MGMT_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')" \
+        && "$current_source" != "$MGMT_LIBVIRT_NET" ]]; then
+        die "Worker boot NIC ${FABRIC_WORKER_BOOT_MAC} is attached to unexpected source ${current_source}"
+    fi
+    vm_state="$(virsh domstate "$vm" 2>/dev/null)" || die "Could not inspect ${vm}"
+    if [[ "$vm_state" == running ]]; then
+        attach_flags=(--live)
+    fi
+    info "Moving worker boot NIC ${FABRIC_WORKER_BOOT_MAC} off the management network onto ${FABRIC_BRIDGE}..."
+    if [[ -n "$current_source" ]]; then
+        virsh detach-interface "$vm" network --mac "$FABRIC_WORKER_BOOT_MAC" --config "${attach_flags[@]}" >/dev/null \
+            || die "Could not detach the worker boot NIC from the management network"
+    fi
+    virsh attach-interface --domain "$vm" --type bridge --source "$FABRIC_BRIDGE" \
+        --model virtio --mac "$FABRIC_WORKER_BOOT_MAC" --config "${attach_flags[@]}" >/dev/null \
+        || die "Could not attach the worker boot NIC to ${FABRIC_BRIDGE}"
+}
+
 # Prepare one reusable virtual BareMetalHost. Existing extra hosts are left
 # untouched; only the selected host is connected to the AgentlessNet fabric.
 bmaas_prepare_hosts() {
@@ -6710,6 +7268,7 @@ PY
             || die "Could not add the dedicated BMaaS host link ${switch}/swp5"
     fi
     bmaas_wire_host_link_to_switch_guest "$switch" swp5
+    ensure_worker_boot_nic_on_fabric "$bmh_name"
     if ! ip link show "$bridge" >/dev/null 2>&1; then
         sudo ip link add "$bridge" type bridge
     fi
@@ -6810,6 +7369,57 @@ path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(ports, indent=2) + "\n")
 path.chmod(0o600)
 PY
+}
+
+assert_fabric_isolation() {
+    local switch_json owner master attached_bridge
+    resolve_fabric_network
+    owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
+    [[ "$owner" == "$FABRIC_BRIDGE_OWNER_ALIAS" ]] \
+        || die "Host fabric bridge ${FABRIC_BRIDGE} is not owned by the lab"
+    [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
+        || die "Host fabric bridge ${FABRIC_BRIDGE} must remain L2-only"
+    master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
+    [[ "$master" == "$FABRIC_BRIDGE" ]] \
+        || die "Host link ${FABRIC_HUB_HOST_LINK} is not attached to ${FABRIC_BRIDGE}"
+    attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
+        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac { print $3; exit }')"
+    [[ "$attached_bridge" == "$FABRIC_BRIDGE" ]] \
+        || die "Hub fabric NIC ${FABRIC_HUB_MAC} is not attached to ${FABRIC_BRIDGE}"
+    switch_json="$(switch_admin_exec "$FABRIC_HUB_SWITCH" \
+        bridge -j vlan show dev "$FABRIC_HUB_SWITCH_PORT")" \
+        || die "Could not read VLAN state for ${FABRIC_HUB_SWITCH}/${FABRIC_HUB_SWITCH_PORT}"
+    jq -e --arg port "$FABRIC_HUB_SWITCH_PORT" --argjson vlan 1 '
+      length == 1
+      and .[0].ifname == $port
+      and (.[0].vlans | length == 1)
+      and (.[0].vlans[0].vlan | tonumber) == $vlan
+      and (.[0].vlans[0].flags | index("PVID") != null)
+      and (.[0].vlans[0].flags | index("Egress Untagged") != null)
+    ' <<<"$switch_json" >/dev/null \
+        || die "Fabric port ${FABRIC_HUB_SWITCH}/${FABRIC_HUB_SWITCH_PORT} is not access VLAN 1 only"
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+      ip -o -4 addr show dev eth1 | grep -Fqw "$1/24"
+      ip -o -4 addr show dev eth0 | grep -Fqw "$2/24"
+    ' sh "$FABRIC_NETNODE_ADDRESS" "${MGMT_PREFIX}.30" \
+        || die "The net-node does not have independent fabric and management addresses"
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+      iptables -C INPUT -i eth1 -d "$1" -j DROP >/dev/null 2>&1
+      iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1
+      iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1
+    ' sh "$MGMT_CIDR" \
+        || die "The net-node management/fabric isolation rules are absent"
+    local failsafe
+    failsafe="$(docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+      ns="$(ip netns list | awk "{print \$1; exit}")"
+      [ -n "$ns" ]
+      sw="$(ip -o -4 addr show | awk -v v="$1" '\''$0 ~ ("inet " v "/24") {print $2; exit}'\'')"
+      [ -n "$sw" ]
+      if ip netns exec "$ns" ping -I "$(ip netns exec "$ns" ip -o -4 addr show | awk "/inet 10\.200\./ {sub(/:$/,\"\",\$2); print \$2; exit}")" -c 1 -W 1 "$1" >/dev/null 2>&1; then echo reachable; else echo blocked; fi
+    ' sh "${MGMT_PREFIX}.30" 2>/dev/null || printf unknown)"
+    [[ "$failsafe" == blocked ]] \
+        || die "A tenant namespace reached the net-node management address (${failsafe})"
+    info "Fabric isolation verified: management ${MGMT_CIDR} is separated from fabric ${FABRIC_SUBNET}."
 }
 
 bmaas_configure_host_ports() {
@@ -7500,11 +8110,14 @@ step "STEP 3 OF 5: Deploying or reusing the Containerlab fabric"
     uv sync --locked --group development
 )
 resolve_mgmt_network
+resolve_fabric_network
 write_provider_inventory
 ensure_cumulus_admin_identity
 prepare_cumulus_startup_config
 write_cumulus_ssh_config
 ensure_containerlab_net_node
+resolve_fabric_network
+ensure_host_fabric_bridge
 assert_containerlab_switch_images
 wait_for_cumulus_guests
 bmaas_configure_host_ports
@@ -7523,6 +8136,7 @@ write_cumulus_ssh_config
 prepare_containerlab_switches
 configure_containerlab_fabric
 assert_provider_key_survived "trunk initialization"
+ensure_fabric_isolation
 prepare_containerlab_dhcp_supervisor
 prepare_aap_networking_instance_group
 wait_for_existing_provider_deletions \
@@ -7558,6 +8172,7 @@ seed_quota_defaults \
 ensure_osac_tenant
 "$CLI_BIN" --config "$CLI_CONFIG_DIR" --tenant "$OSAC_TENANT" tenant "$OSAC_TENANT"
 wait_for_tenant_default_networking
+assert_fabric_isolation
 }
 
 # Prepare an existing lab for a standalone --cleanup run. This never boots the
