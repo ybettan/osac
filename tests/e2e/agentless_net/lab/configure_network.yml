@@ -65,3 +65,37 @@
       loop_control:
         loop_var: _agentless_net_fabric_trunk
         label: "{{ inventory_hostname }}/{{ _agentless_net_fabric_trunk }}"
+
+    - name: Configure fabric default VLAN port {{ _agentless_net_fabric_port }}
+      ansible.builtin.include_role:
+        name: ansible_network.network_runner.switch
+        tasks_from: conf_access_port
+      vars:
+        port_name: "{{ _agentless_net_fabric_port }}"
+        port_description: "OSAC fabric default VLAN hub path"
+        vlan_id: "{{ agentless_net_provisioning_network.vlan_id }}"
+      loop: "{{ agentless_net_fabric_default_ports.get(inventory_hostname, []) }}"
+      loop_control:
+        loop_var: _agentless_net_fabric_port
+        label: "{{ inventory_hostname }}/{{ _agentless_net_fabric_port }}"
+
+    - name: Verify fabric default VLAN port {{ _agentless_net_fabric_port }} is untagged
+      ansible.builtin.raw: >-
+        bridge -j vlan show dev {{ _agentless_net_fabric_port }}
+      register: _agentless_net_fabric_port_after
+      changed_when: false
+      until: >-
+        _agentless_net_fabric_port_after.rc == 0
+        and
+        (((_agentless_net_fabric_port_after.stdout | from_json)
+          | selectattr('ifname', 'equalto', _agentless_net_fabric_port)
+          | selectattr('vlans', 'defined')
+          | selectattr('vlans')
+          | list
+          | length) == 1)
+      retries: 30
+      delay: 2
+      loop: "{{ agentless_net_fabric_default_ports.get(inventory_hostname, []) }}"
+      loop_control:
+        loop_var: _agentless_net_fabric_port
+        label: "{{ inventory_hostname }}/{{ _agentless_net_fabric_port }}"

@@ -4240,3 +4240,183 @@ def test_caas_runner_cleans_up_only_through_the_run_journal() -> None:
         "caas_cli create externalipattachment",
     ):
         assert forbidden not in runner
+
+
+def test_fabric_lab_inventory_separates_the_hub_default_vlan_port(tmp_path) -> None:
+    inventory = yaml.safe_load(
+        (REPO_ROOT / "tests/e2e/agentless_net/lab/inventory.yml").read_text()
+    )
+    all_vars = inventory["all"]["vars"]
+    assert all_vars["agentless_net_fabric_default_ports"] == {
+        "clab-agentless-net-lab-leaf-1": ["swp4"]
+    }
+    switches = inventory["all"]["children"]["switches"]["hosts"]
+    assert switches["clab-agentless-net-lab-leaf-1"]["trunk_ports"] == ["swp1", "swp3"]
+    assert switches["clab-agentless-net-lab-leaf-2"]["trunk_ports"] == ["swp1"]
+    playbook = (
+        REPO_ROOT / "tests/e2e/agentless_net/lab/configure_network.yml"
+    ).read_text()
+    assert "tasks_from: conf_access_port" in playbook
+    assert "agentless_net_fabric_default_ports" in playbook
+
+    result, output_path, manifest_path = render_provider_inventory(
+        tmp_path,
+        REPO_ROOT / "tests/e2e/agentless_net/lab/inventory.yml",
+    )
+    assert result.returncode == 0, result.stderr
+    rendered = yaml.safe_load(output_path.read_text())
+    assert rendered["all"]["vars"]["agentless_net_fabric_default_ports"] == {
+        "clab-agentless-net-lab-leaf-1": ["swp4"]
+    }
+    manifest = json.loads(manifest_path.read_text())
+    trunk_ports = {
+        switch["name"]: set(switch["trunk_ports"]) for switch in manifest["switches"]
+    }
+    assert "swp4" not in trunk_ports["clab-agentless-net-lab-leaf-1"]
+
+
+def test_provider_inventory_rejects_fabric_default_port_overlaps(tmp_path) -> None:
+    source = yaml.safe_load(
+        (REPO_ROOT / "tests/e2e/agentless_net/lab/inventory.yml").read_text()
+    )
+    source["all"]["vars"]["agentless_net_fabric_default_ports"] = {
+        "clab-agentless-net-lab-leaf-1": ["swp3"]
+    }
+    inventory = tmp_path / "trunk-overlap.yml"
+    inventory.write_text(yaml.safe_dump(source, sort_keys=False))
+    result, _, _ = render_provider_inventory(tmp_path, inventory)
+    assert result.returncode != 0
+    assert "must not overlap declared Subnet trunks" in result.stderr
+
+    source["all"]["vars"]["agentless_net_fabric_default_ports"] = {
+        "clab-agentless-net-lab-leaf-1": ["swp5"]
+    }
+    inventory.write_text(yaml.safe_dump(source, sort_keys=False))
+    result, _, _ = render_provider_inventory(tmp_path, inventory)
+    assert result.returncode != 0
+    assert "must not be assigned more than once" in result.stderr
+
+
+def test_resolve_fabric_network_rejects_management_overlap_and_foreign_bridge(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ip_script = bin_dir / "ip"
+    ip_script.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "link show br-osac-fabric") exit "${BRIDGE_EXISTS:-1}" ;;\n'
+        '  "-o -4 addr show dev br-osac-fabric") printf "%s" "${BRIDGE_ADDRS:-}" ;;\n'
+        '  "link show leaf1-swp4") printf "2: leaf1-swp4@if3: <BROADCAST,MULTICAST,UP> mtu 1500\\n" ;;\n'
+        '  "-o link show leaf1-swp4") printf "2: leaf1-swp4@if3: <BROADCAST,MULTICAST,UP> mtu 1500 master br-osac-fabric state forwarding\\n" ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    ip_script.chmod(0o755)
+    cat_script = bin_dir / "cat"
+    cat_script.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *ifalias*) printf '%s' \"${BRIDGE_OWNER:-}\" ;;\n"
+        "  *) /usr/bin/cat \"$@\" ;;\n"
+        "esac\n"
+    )
+    cat_script.chmod(0o755)
+    virsh_script = bin_dir / "virsh"
+    virsh_script.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  dominfo*) exit 0 ;;\n'
+        '  domiflist*) exit 0 ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    virsh_script.chmod(0o755)
+    helper = function_block("resolve_fabric_network", "hub_node_exec")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+MGMT_BRIDGE=br-agentles
+MGMT_CIDR=192.168.162.0/24
+MGMT_VM_NAME=hub-vm
+FABRIC_BRIDGE=br-osac-fabric
+FABRIC_BRIDGE_OWNER_ALIAS=osac-agentless-fabric
+FABRIC_HUB_HOST_LINK=leaf1-swp4
+FABRIC_SUBNET="$FABRIC_SUBNET"
+FABRIC_NETNODE_ADDRESS=192.168.184.2
+FABRIC_HUB_ADDRESS=192.168.184.10
+FABRIC_DNS_SERVER=192.168.184.2
+{helper}
+resolve_fabric_network
+"""
+    environment = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FABRIC_SUBNET": "192.168.162.0/24",
+    }
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode != 0
+    assert "outside the management subnet" in result.stderr
+
+    environment = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FABRIC_SUBNET": "192.168.184.0/24",
+        "BRIDGE_EXISTS": "0",
+        "BRIDGE_ADDRS": "",
+        "BRIDGE_OWNER": "another-owner",
+    }
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode != 0
+    assert "belongs to another owner" in result.stderr
+
+    environment["BRIDGE_OWNER"] = "osac-agentless-fabric"
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode == 0, result.stderr
+
+    environment["BRIDGE_ADDRS"] = "4: br-osac-fabric    inet 192.168.184.1/24 scope global br-osac-fabric\n"
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode != 0
+    assert "must remain L2-only" in result.stderr
+
+
+def test_worker_boot_nic_moves_off_management_to_the_isolated_fabric_bridge(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "virsh-calls"
+    virsh_script = bin_dir / "virsh"
+    virsh_script.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$CALLS"\n'
+        'case "$*" in\n'
+        '  "domiflist worker-vm") printf " -           network   test-infra-net-agentless-lab-mgmt   virtio   52:54:00:bb:cc:ab\\n" ;;\n'
+        '  "net-info test-infra-net-agentless-lab-mgmt") printf "Bridge:         br-agentles\\n" ;;\n'
+        '  "domstate worker-vm") printf "shut off\\n" ;;\n'
+        '  *) exit 0 ;;\n'
+        "esac\n"
+    )
+    virsh_script.chmod(0o755)
+    helper = function_block("ensure_worker_boot_nic_on_fabric", "bmaas_prepare_hosts")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+MGMT_LIBVIRT_NET=test-infra-net-agentless-lab-mgmt
+FABRIC_BRIDGE=br-osac-fabric
+FABRIC_WORKER_BOOT_MAC=52:54:00:bb:cc:ab
+{helper}
+ensure_worker_boot_nic_on_fabric worker-vm
+"""
+    result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CALLS": str(calls)})
+    assert result.returncode == 0, result.stderr
+    lines = calls.read_text().splitlines()
+    assert any(line.startswith("detach-interface worker-vm network --mac 52:54:00:bb:cc:ab --config") for line in lines)
+    assert any(line.startswith("attach-interface --domain worker-vm --type bridge --source br-osac-fabric") for line in lines)
+
+
+def test_fabric_default_vlan_dns_keeps_hub_routes_on_the_fabric_endpoint() -> None:
+    block = function_block("ensure_fabric_provisioning_dns", "ensure_fabric_isolation")
+    assert "listen-address=${address}" in block
+    assert "interface=eth1" in block
+    assert "address=/.${cluster_domain}/${hub_address}" in block
+    assert "dhcp-range=${dhcp_range},255.255.255.0,12h" in block
+    assert "dhcp-option=option:router,${address}" in block
+    assert "dhcp-option=option:dns-server,${address}" in block
+    assert "192.168.184.240" not in block
