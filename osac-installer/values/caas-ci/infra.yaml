@@ -23,6 +23,10 @@ cnv:
 mce:
   # The CaaS CI profile owns and configures its standalone MCE installation.
   enabled: true
+  # CaaS workers boot from RHCOS DiskImages and BMaaS owns their lifecycle;
+  # disable Assisted image service reclaim so Agent unbind is direct.
+  imageService:
+    enabled: false
 
 # --- Infrastructure (osac-infra) ---
 caIssuer:

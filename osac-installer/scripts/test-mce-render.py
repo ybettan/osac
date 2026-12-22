@@ -88,15 +88,24 @@ def selected(docs: list[dict[str, Any]], resources: tuple[tuple[str, str], ...])
     return [resource(docs, kind, name) for kind, name in resources]
 
 
-def assert_configuration_contract(infra: list[dict[str, Any]]) -> None:
+def assert_configuration_contract(
+    infra: list[dict[str, Any]], expected_mce: dict[str, Any] | None = None
+) -> None:
     """Check the rendered MCE config, import policy, and bootstrap hook wiring."""
     config = resource(infra, "ConfigMap", "osac-infra-mce-config")
     agent_service_config = yaml.safe_load(config["data"]["config.yaml"])
     assert agent_service_config["kind"] == "AgentServiceConfig"
     assert agent_service_config["metadata"]["name"] == "agent"
-    assert "agent-install.openshift.io/enable-image-service" not in agent_service_config["metadata"].get(
-        "annotations", {}
-    ), "MCE image service must remain enabled when MCE is enabled"
+    annotations = agent_service_config["metadata"].get("annotations", {})
+    image_service = (expected_mce or {}).get("imageService") or {}
+    if image_service.get("enabled", True):
+        assert "agent-install.openshift.io/enable-image-service" not in annotations, (
+            "MCE image service must remain enabled by default"
+        )
+    else:
+        assert annotations.get("agent-install.openshift.io/enable-image-service") == "false", (
+            "CaaS must disable the MCE image service"
+        )
 
     assert "acm-import-policy.yaml" in config["data"], "render the import policy for the bootstrap hook"
     policy = yaml.safe_load(config["data"]["acm-import-policy.yaml"])
@@ -184,7 +193,7 @@ def assert_image_override_contract(infra: list[dict[str, Any]], expected_mce: di
 
 
 def assert_infrastructure_contract(infra: list[dict[str, Any]], expected_mce: dict[str, Any]) -> None:
-    assert_configuration_contract(infra)
+    assert_configuration_contract(infra, expected_mce)
     assert_image_override_contract(infra, expected_mce)
 
 
@@ -273,9 +282,12 @@ def check_absent_overrides() -> None:
         assert_infrastructure_contract(infra, infra_values)
 
 
-def check_caas_inherits_defaults() -> None:
+def check_caas_profile_disables_image_service() -> None:
     caas_values = yaml.safe_load(CAAS_VALUES.read_text(encoding="utf-8"))
-    assert caas_values["mce"] == {"enabled": True}, "CaaS must explicitly enable MCE without duplicating defaults"
+    assert caas_values["mce"] == {
+        "enabled": True,
+        "imageService": {"enabled": False},
+    }, "CaaS must explicitly enable MCE and disable the Assisted image service"
 
     caas_args = ("--values", str(CAAS_VALUES))
     caas_deps = render("osac-deps", DEPS_CHART, *caas_args)
@@ -290,9 +302,9 @@ def main() -> None:
     check_arbitrary_configured_values()
     check_empty_overrides()
     check_absent_overrides()
-    check_caas_inherits_defaults()
+    check_caas_profile_disables_image_service()
     subprocess.run([sys.executable, str(INSTALLER / "scripts/test-mce-auto-import.py")], check=True)
-    print("MCE disabled-default, configured-value, no-override, CaaS and auto-import checks passed.")
+    print("MCE disabled-default, configured-value, no-override, CaaS image-service disablement and auto-import checks passed.")
 
 
 if __name__ == "__main__":
