@@ -817,14 +817,37 @@ def _withdraw_management_route(address: str) -> bool:
     return changed
 
 
+def _management_interfaces(record: _ManagementRecord) -> list[str]:
+    return list(dict.fromkeys([
+        record["external_interface"],
+        record["host_interface"],
+        *record["tenant_interfaces"],
+    ]))
+
+
 def _management_nat_rules(record: _ManagementRecord) -> list[list[str]]:
-    # Translate on the external uplink (customers) and on tenant VirtualNetwork
+    # Translate on the external uplink (customers), the fabric/management host
+    # segment (clients sharing the VIP segment), and tenant VirtualNetwork
     # host interfaces (NATGateway hairpin). Forwarding is gated separately by
     # conntrack DNAT state, the original destination, and the translated VIP;
     # a local management VIP is rejected before any write.
     rule = _dnat_rule(record["owner"], record["external_ip"], record["vip"])
-    interfaces = [record["external_interface"], *record["tenant_interfaces"]]
-    return [["-i", interface, *rule] for interface in interfaces]
+    return [["-i", interface, *rule] for interface in _management_interfaces(record)]
+
+
+def _management_snat_rules(record: _ManagementRecord) -> list[list[str]]:
+    # Management clients can share a segment with the destination VIP. Without
+    # source translation the VIP replies directly and bypasses the net-node's
+    # reverse DNAT, so every DNATed path is masqueraded onto the host interface
+    # before the VIP sees it.
+    return [[
+        "-o", record["host_interface"],
+        "-d", f"{record['vip']}/32",
+        "-m", "conntrack", "--ctstate", "DNAT",
+        "--ctorigdst", f"{record['external_ip']}/32",
+        "-m", "comment", "--comment", f"{record['owner']}:snat",
+        "-j", "MASQUERADE",
+    ]]
 
 
 def _management_forward_rules(
@@ -849,8 +872,7 @@ def _management_forward_rules(
         "-m", "comment", "--comment", f"{owner}:out",
         "-j", "ACCEPT",
     ]
-    interfaces = [record["external_interface"], *record["tenant_interfaces"]]
-    return [*(inbound(interface) for interface in interfaces), outbound]
+    return [*(inbound(interface) for interface in _management_interfaces(record)), outbound]
 
 
 def _verify_management_rule_grammar(rule: list[str], match: re.Match) -> None:
@@ -1069,6 +1091,13 @@ def reconcile_management_external_ip_attachment(
         changed = _ensure_iptables_rule(
             "nat", "PREROUTING", rule, insert=False
         ) or changed
+    # Insert ahead of shared POSTROUTING bypass hooks so answers to DNATed
+    # management VIPs also cover clients whose source was already NATed to a
+    # NATGateway external address.
+    for rule in _management_snat_rules(record):
+        changed = _ensure_iptables_rule(
+            "nat", "POSTROUTING", rule, insert=True
+        ) or changed
     changed = _ensure_management_forward_chain() or changed
     for rule in _management_forward_rules(record):
         changed = _ensure_iptables_rule(
@@ -1093,6 +1122,10 @@ def delete_management_external_ip_attachment(attachment: dict[str, Any]) -> bool
     for rule in _management_nat_rules(record):
         changed = _delete_iptables_rule(
             "nat", "PREROUTING", rule
+        ) or changed
+    for rule in _management_snat_rules(record):
+        changed = _delete_iptables_rule(
+            "nat", "POSTROUTING", rule
         ) or changed
     for rule in _management_forward_rules(record):
         changed = _delete_iptables_rule(

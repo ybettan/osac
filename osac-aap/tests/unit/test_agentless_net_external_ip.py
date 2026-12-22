@@ -387,14 +387,26 @@ def test_management_attach_writes_host_rules_then_publishes_the_route(monkeypatc
         "-m", "comment", "--comment", f"osac-eia:{MANAGEMENT_UID}:dnat",
         "-j", "DNAT", "--to-destination", MANAGEMENT_VIP,
     ]
-    dnat_writes = [command for command in writes if command[3] == "nat"]
-    assert all(
-        command[4:6] == ["-A", "PREROUTING"] for command in dnat_writes
-    )
+    dnat_writes = [
+        command for command in writes if command[3:6] == ["nat", "-A", "PREROUTING"]
+    ]
     assert [command[6:] for command in dnat_writes] == [
         ["-i", "eth0", *dnat],
+        ["-i", "eth1", *dnat],
         ["-i", "osacvn11111111h", *dnat],
     ]
+    snat_writes = [
+        command for command in writes
+        if command[3:7] == ["nat", "-I", "POSTROUTING", "1"]
+    ]
+    assert [command[7:] for command in snat_writes] == [[
+        "-o", "eth1",
+        "-d", f"{MANAGEMENT_VIP}/32",
+        "-m", "conntrack", "--ctstate", "DNAT",
+        "--ctorigdst", f"{MANAGEMENT_EXTERNAL_IP}/32",
+        "-m", "comment", "--comment", f"osac-eia:{MANAGEMENT_UID}:snat",
+        "-j", "MASQUERADE",
+    ]]
 
     forward_writes = [
         command[7:]
@@ -403,11 +415,13 @@ def test_management_attach_writes_host_rules_then_publishes_the_route(monkeypatc
             "-I", external_ip.MANAGEMENT_FORWARD_CHAIN, "1"
         ]
     ]
-    assert len(forward_writes) == 3
+    assert len(forward_writes) == 4
     inbound = next(rule for rule in forward_writes if rule[1] == "eth0")
+    host_inbound = next(rule for rule in forward_writes if rule[1] == "eth1")
     tenant_inbound = next(rule for rule in forward_writes if rule[1] == "osacvn11111111h")
     outbound = next(rule for rule in forward_writes if rule[0] == "-s")
     assert inbound[:4] == ["-i", "eth0", "-d", f"{MANAGEMENT_VIP}/32"]
+    assert host_inbound[:4] == ["-i", "eth1", "-d", f"{MANAGEMENT_VIP}/32"]
     assert tenant_inbound[:4] == [
         "-i", "osacvn11111111h", "-d", f"{MANAGEMENT_VIP}/32"
     ]
@@ -551,6 +565,8 @@ def test_management_retirement_keeps_the_active_external_rules(monkeypatch):
     seed_record = external_ip._management_record(seed)
     for rule in external_ip._management_nat_rules(seed_record):
         present.add((("iptables", "-w", "-t", "nat"), "PREROUTING", tuple(rule)))
+    for rule in external_ip._management_snat_rules(seed_record):
+        present.add((("iptables", "-w", "-t", "nat"), "POSTROUTING", tuple(rule)))
     for rule in external_ip._management_forward_rules(seed_record):
         present.add(
             (
@@ -583,6 +599,9 @@ def test_management_retirement_keeps_the_active_external_rules(monkeypatch):
     surviving = {
         (("iptables", "-w", "-t", "nat"), "PREROUTING", tuple(rule))
         for rule in external_ip._management_nat_rules(active_record)
+    } | {
+        (("iptables", "-w", "-t", "nat"), "POSTROUTING", tuple(rule))
+        for rule in external_ip._management_snat_rules(active_record)
     } | {
         (
             ("iptables", "-w", "-t", "filter"),
@@ -658,9 +677,15 @@ def test_management_detach_withdraws_the_route_before_removing_rules(monkeypatch
     ) is True
 
     assert [event[0] for event in events] == [
-        "route", "rule", "rule", "rule", "rule", "rule", "conntrack", "chain",
+        "route",
+        *(["rule"] * 8),
+        "conntrack",
+        "chain",
     ]
     assert events[0] == ("route", MANAGEMENT_EXTERNAL_IP)
+    assert events[1][1:3] == ("nat", "PREROUTING")
+    assert events[4][1:3] == ("nat", "POSTROUTING")
+    assert events[5][1:3] == ("filter", external_ip.MANAGEMENT_FORWARD_CHAIN)
     assert events[-1] == ("chain",)
 
 
