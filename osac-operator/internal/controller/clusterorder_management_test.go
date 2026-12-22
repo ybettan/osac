@@ -528,7 +528,7 @@ var _ = Describe("ClusterOrder management publication", func() {
 	It("uses the HostedControlPlane Konnectivity signer CA", func() {
 		secretName, caKey, ok := managementRouteServingCA(hypershiftv1beta1.Konnectivity)
 		Expect(ok).To(BeTrue())
-		Expect(secretName).To(Equal("konnectivity-cluster-serving-signer"))
+		Expect(secretName).To(Equal("konnectivity-signer"))
 		Expect(caKey).To(Equal("ca.crt"))
 	})
 
