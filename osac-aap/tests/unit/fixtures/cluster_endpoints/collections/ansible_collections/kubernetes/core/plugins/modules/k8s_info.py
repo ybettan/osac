@@ -43,6 +43,38 @@ def main() -> None:
         resources = [{"data": {"kubeconfig": base64.b64encode(kubeconfig).decode()}}]
     elif kind == "Pod":
         resources = [{"status": {"phase": "Running"}}]
+    elif kind == "Network":
+        if params["api_version"] != "operator.openshift.io/v1" or params["name"] != "cluster":
+            module.fail_json(msg="unexpected cluster network operator read")
+        resources = [
+            {
+                "spec": {
+                    "defaultNetwork": {
+                        "ovnKubernetesConfig": {
+                            "gatewayConfig": {"ipForwarding": "Restricted"}
+                        }
+                    }
+                }
+            }
+        ]
+    elif kind == "DaemonSet":
+        if (
+            params["api_version"] != "apps/v1"
+            or params["namespace"] != "openshift-ovn-kubernetes"
+            or params["name"] != "ovnkube-node"
+        ):
+            module.fail_json(msg="unexpected OVN-Kubernetes node DaemonSet read")
+        resources = [
+            {
+                "metadata": {"generation": 1},
+                "status": {
+                    "observedGeneration": 1,
+                    "desiredNumberScheduled": 1,
+                    "updatedNumberScheduled": 1,
+                    "numberReady": 1,
+                },
+            }
+        ]
     elif kind == "Service":
         address = os.environ["OSAC_TEST_INGRESS_ADDRESS"]
         resources = [{"status": {"loadBalancer": {"ingress": [{"ip": address}]}}}]

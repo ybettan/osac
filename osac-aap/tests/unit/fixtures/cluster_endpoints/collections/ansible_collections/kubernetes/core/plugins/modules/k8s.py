@@ -11,6 +11,7 @@ def main() -> None:
         argument_spec={
             "state": {"type": "str", "required": True},
             "definition": {"type": "dict", "required": True},
+            "merge_type": {"type": "list", "elements": "str"},
             "kubeconfig": {"type": "raw"},
         },
         supports_check_mode=True,
@@ -27,6 +28,18 @@ def main() -> None:
             module.fail_json(
                 msg="guest API server was not rewritten to the in-hub Service FQDN"
             )
+    if definition.get("kind") == "Network":
+        if (
+            definition.get("apiVersion") != "operator.openshift.io/v1"
+            or definition.get("metadata", {}).get("name") != "cluster"
+            or definition.get("spec", {})
+            .get("defaultNetwork", {})
+            .get("ovnKubernetesConfig", {})
+            .get("gatewayConfig", {})
+            .get("ipForwarding")
+            != "Global"
+        ):
+            module.fail_json(msg="cluster network operator did not receive global IP forwarding")
     if definition.get("kind") == "IPAddressPool":
         expected_address = os.environ["OSAC_TEST_INGRESS_ADDRESS"]
         addresses = definition.get("spec", {}).get("addresses", [])

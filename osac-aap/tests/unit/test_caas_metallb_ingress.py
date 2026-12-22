@@ -21,6 +21,7 @@ WAIT_FOR = COLLECTIONS / "osac" / "service" / "roles" / "wait_for"
 OCP_CI_SMALL = COLLECTIONS / "osac" / "templates" / "roles" / "ocp_ci_small"
 CI_EXTERNAL_ACCESS = COLLECTIONS / "ci" / "steps" / "roles" / "external_access"
 CI_TASKS = CI_EXTERNAL_ACCESS / "tasks"
+METALLB_TASKS = COLLECTIONS / "osac" / "service" / "roles" / "metallb_ingress" / "tasks"
 
 
 def load_tasks(path: Path) -> list[dict]:
@@ -423,3 +424,48 @@ def test_empty_vip_range_fails_before_claiming(ip_range) -> None:
     )
     assert passed is bool(ip_range)
     assert index_of(tasks, "ansible.builtin.assert") < index_of(tasks, "ci.steps.ingress_vip_claim")
+def test_guest_metallb_enables_global_ip_forwarding_before_creating_metallb() -> None:
+    tasks = load_tasks(METALLB_TASKS / "configure_metallb_ingress.yml")
+    text = yaml.safe_dump(tasks)
+
+    read = next(
+        task for task in tasks if task.get("name") == "Read the cluster network operator configuration"
+    )
+    assert read["kubernetes.core.k8s_info"]["api_version"] == "operator.openshift.io/v1"
+    assert read["kubernetes.core.k8s_info"]["kind"] == "Network"
+    assert read["kubernetes.core.k8s_info"]["name"] == "cluster"
+
+    patch = next(
+        task for task in tasks if task.get("name") == "Enable global IP forwarding for guest MetalLB ingress"
+    )
+    assert patch["kubernetes.core.k8s"]["state"] == "patched"
+    assert patch["kubernetes.core.k8s"]["merge_type"] == ["merge"]
+    assert patch["kubernetes.core.k8s"]["definition"]["apiVersion"] == "operator.openshift.io/v1"
+    assert patch["kubernetes.core.k8s"]["definition"]["kind"] == "Network"
+    assert patch["kubernetes.core.k8s"]["definition"]["metadata"]["name"] == "cluster"
+    assert (
+        patch["kubernetes.core.k8s"]["definition"]["spec"]["defaultNetwork"]["ovnKubernetesConfig"]
+        ["gatewayConfig"]["ipForwarding"]
+        == "Global"
+    )
+    assert patch["no_log"] is True
+    assert patch["when"]
+
+    wait = next(
+        task for task in tasks if task.get("name") == "Wait for OVN-Kubernetes nodes to apply global IP forwarding"
+    )
+    assert wait["kubernetes.core.k8s_info"]["namespace"] == "openshift-ovn-kubernetes"
+    assert wait["kubernetes.core.k8s_info"]["kind"] == "DaemonSet"
+    assert wait["kubernetes.core.k8s_info"]["name"] == "ovnkube-node"
+    assert wait["no_log"] is True
+    assert "updatedNumberScheduled" in str(wait["until"])
+    assert "numberReady" in str(wait["until"])
+    assert "is changed" in str(wait["when"])
+
+    assert index_of(tasks, "Enable global IP forwarding for guest MetalLB ingress") < index_of(
+        tasks, "Create metallb namespace"
+    )
+    assert index_of(tasks, "Wait for OVN-Kubernetes nodes to apply global IP forwarding") < index_of(
+        tasks, "Create metallb instance"
+    )
+    assert "operator.openshift.io/v1" in text

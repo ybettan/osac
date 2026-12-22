@@ -21,6 +21,70 @@
   delay: 10
   no_log: true
 
+- name: Read the cluster network operator configuration
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ metallb_ingress_admin_kubeconfig }}"
+    api_version: operator.openshift.io/v1
+    kind: Network
+    name: cluster
+  register: _metallb_ingress_cluster_network
+  no_log: true
+
+- name: Record the OVN-Kubernetes node DaemonSet generation
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ metallb_ingress_admin_kubeconfig }}"
+    api_version: apps/v1
+    kind: DaemonSet
+    namespace: openshift-ovn-kubernetes
+    name: ovnkube-node
+  register: _metallb_ingress_ovnkube_node_before
+  no_log: true
+
+- name: Enable global IP forwarding for guest MetalLB ingress
+  kubernetes.core.k8s:
+    kubeconfig: "{{ metallb_ingress_admin_kubeconfig }}"
+    state: patched
+    merge_type: [merge]
+    definition:
+      apiVersion: operator.openshift.io/v1
+      kind: Network
+      metadata:
+        name: cluster
+      spec:
+        defaultNetwork:
+          ovnKubernetesConfig:
+            gatewayConfig:
+              ipForwarding: Global
+  register: _metallb_ingress_ip_forwarding
+  when: >-
+    (_metallb_ingress_cluster_network.resources[0].spec.defaultNetwork.ovnKubernetesConfig.gatewayConfig.ipForwarding
+     | default('')) != 'Global'
+  no_log: true
+
+- name: Wait for OVN-Kubernetes nodes to apply global IP forwarding
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ metallb_ingress_admin_kubeconfig }}"
+    api_version: apps/v1
+    kind: DaemonSet
+    namespace: openshift-ovn-kubernetes
+    name: ovnkube-node
+  register: _metallb_ingress_ovnkube_node
+  until: >-
+    _metallb_ingress_ovnkube_node.resources | length == 1 and
+    (_metallb_ingress_ovnkube_node.resources[0].metadata.generation | int) >
+      (_metallb_ingress_ovnkube_node_before.resources[0].metadata.generation | int) and
+    (_metallb_ingress_ovnkube_node.resources[0].status.observedGeneration | default(0) | int) >=
+      (_metallb_ingress_ovnkube_node.resources[0].metadata.generation | int) and
+    (_metallb_ingress_ovnkube_node.resources[0].status.desiredNumberScheduled | default(0) | int) > 0 and
+    (_metallb_ingress_ovnkube_node.resources[0].status.updatedNumberScheduled | default(0) | int) ==
+      (_metallb_ingress_ovnkube_node.resources[0].status.desiredNumberScheduled | default(0) | int) and
+    (_metallb_ingress_ovnkube_node.resources[0].status.numberReady | default(0) | int) ==
+      (_metallb_ingress_ovnkube_node.resources[0].status.desiredNumberScheduled | default(0) | int)
+  retries: 60
+  delay: 10
+  when: _metallb_ingress_ip_forwarding is defined and _metallb_ingress_ip_forwarding is changed
+  no_log: true
+
 - name: Create metallb namespace
   kubernetes.core.k8s:
     state: present
