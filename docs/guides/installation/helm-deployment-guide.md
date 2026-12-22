@@ -858,7 +858,7 @@ and `osac-infra`. Keys a chart doesn't recognize are ignored.
 | `metallb.channel` | Update channel for MetalLB. | `stable` |
 | `mce.enabled` | Creates the standalone multicluster engine `Subscription`, agent configuration, and temporary Assisted image bridge. Enable it for CaaS unless RHACM or an existing MCE installation provides it. | `false` |
 | `mce.channel` | Update channel for multicluster engine. | `stable-2.17` |
-| `mce.imageService.enabled` | Creates and runs the Assisted Image Service. Keep enabled until the Assisted discovery-artifact fix is released and verified. | `true` |
+| `mce.imageService.enabled` | Creates and runs the Assisted Image Service. The `caas-ci` profile disables it because CaaS workers boot from RHCOS DiskImages with inline ignition and BMaaS owns host lifecycle. | `true` |
 | `mce.imageOverrides` | Temporary four-image MCE 5.0 Assisted operand bridge used until a stable MCE 5.0 catalog is available. Rendered only when `mce.enabled` is `true`. | Four pinned Assisted image entries |
 | `mce.osImages` | RHCOS live-ISO entries for agent discovery. | `[]` |
 | `kafka.enabled` | Creates the Streams for Apache Kafka `Subscription` and the Kafka custom resource. Enable when the installer should provide Kafka for fulfillment and metering. Keep `false` for an existing broker and follow [Kafka configuration](kafka-configuration.md). | `false` |

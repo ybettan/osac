@@ -893,6 +893,16 @@ func (i *ignitionFetcherStub) FetchIgnition(context.Context, string) ([]byte, er
 	return i.body, i.err
 }
 
+type recordingIgnition struct {
+	url  string
+	body []byte
+}
+
+func (r *recordingIgnition) FetchIgnition(_ context.Context, url string) ([]byte, error) {
+	r.url = url
+	return r.body, nil
+}
+
 // statusPatchCountingClient counts optimistic status patches so a stable order can
 // prove it writes no status at all.
 type statusPatchCountingClient struct {
@@ -987,6 +997,31 @@ var _ = Describe("Worker discovery ignition prerequisites", func() {
 		Expect(cond.Reason).To(Equal(reasonIgnitionPending))
 		Expect(fc.names).To(BeEmpty())
 		Expect(ignition.calls).To(BeZero())
+	})
+
+	It("derives the discovery ignition URL from the InfraEnv events URL when boot artifacts are absent", func() {
+		ctx := context.Background()
+		r, _, co := workerCreationHarness()
+		infra := workerInfraEnvFixture(r, co, "infra-uid", "")
+		eventsURL := "https://assisted.example.test:6443/api/assisted-install/v2/events" +
+			"?api_key=signed-token&infra_env_id=11111111-2222-3333-4444-555555555555&host_id=host"
+		Expect(unstructured.SetNestedField(infra.Object, eventsURL,
+			"status", "debugInfo", "eventsURL")).To(Succeed())
+		ignition := &recordingIgnition{body: []byte(`{}`)}
+		r.ignition = ignition
+
+		got, res, err := r.fetchDiscoveryIgnition(ctx, co, infra)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.IsZero()).To(BeTrue())
+		Expect(got).To(Equal([]byte(`{}`)))
+		Expect(ignition.url).To(Equal(
+			"https://assisted.example.test:6443/api/assisted-install/v2/infra-envs/" +
+				"11111111-2222-3333-4444-555555555555/downloads/files" +
+				"?api_key=signed-token&file_name=discovery.ign"))
+		Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+		cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 	})
 
 	DescribeTable("returns fetch errors without creating a BMI", func(fetchErr error) {
