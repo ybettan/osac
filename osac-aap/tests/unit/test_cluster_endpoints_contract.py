@@ -765,3 +765,24 @@ def test_bind_publish_address_assertion_is_boolean_typed(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"msg": "bool"' in result.stdout
+
+
+@pytest.mark.parametrize(
+    "task_name",
+    [
+        "configure_guest_ingress",
+        "publish_public_dns_api",
+        "publish_public_dns_ingress",
+    ],
+)
+def test_endpoint_address_assertions_use_boolean_conditionals(task_name: str) -> None:
+    tasks = load(TASKS / f"{task_name}.yaml")
+    assertions = [
+        line
+        for task in tasks
+        for line in task.get("ansible.builtin.assert", {}).get("that", [])
+        if "address" in line
+    ]
+    assert assertions
+    assert any("ansible.utils.ipv4 != false" in line for line in assertions)
+    assert all("ansible.utils.ipaddr('ipv4')" not in line for line in assertions)
