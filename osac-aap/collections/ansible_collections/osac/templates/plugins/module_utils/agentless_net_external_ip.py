@@ -87,12 +87,20 @@ def _owner(uid: str) -> str:
     return f"osac-eia:{uid}"
 
 
-def _ensure_iptables_rule(table: str, chain: str, rule: list[str], *, insert: bool) -> bool:
+def _ensure_iptables_rule(
+    table: str,
+    chain: str,
+    rule: list[str],
+    *,
+    insert: bool,
+    namespace: str | None = None,
+) -> bool:
     return network.ensure_iptables_rule(
         _run,
         table,
         chain,
         rule,
+        namespace=namespace,
         insert=insert,
         error_type=ExternalIPProviderError,
     )
@@ -439,6 +447,42 @@ def _cleanup_empty_external_chain() -> bool:
     )
 
 
+def _tenant_hairpin_snat_rule(
+    attachment: dict[str, Any], subnet: dict[str, Any]
+) -> list[str]:
+    """Translate tenant-to-own-ExternalIP hairpin traffic at the Subnet gateway.
+
+    Without this source translation the tenant gateway receives a packet whose
+    source is the node's own gateway-router address and drops it as a loop.
+    """
+    context = attachment["context"]
+    owner = _owner(attachment["uid"])
+    external_ip = _ipv4(context["external_ip"]["address"], "ExternalIP address")
+    target_ip = _ipv4(context["destination"]["address"], "ExternalIP destination address")
+    interface = _interface(subnet.get("vlan_interface"), "Subnet VLAN interface")
+    try:
+        subnet_cidr = network.parse_canonical_ipv4_network(
+            subnet.get("ipv4_cidr"),
+            context="Subnet IPv4 CIDR",
+            wrong_family_message="Subnet IPv4 CIDR must be IPv4",
+        )
+    except (TypeError, ValueError) as error:
+        raise ExternalIPProviderError(str(error)) from error
+    ipam = subnet.get("ipam")
+    if not isinstance(ipam, dict):
+        raise ExternalIPProviderError("Subnet IPAM state is invalid")
+    gateway = _ipv4(ipam.get("gateway_ipv4"), "Subnet gateway address")
+    return [
+        "-s", str(subnet_cidr),
+        "-o", interface,
+        "-d", f"{target_ip}/32",
+        "-m", "conntrack", "--ctstate", "DNAT",
+        "--ctorigdst", f"{external_ip}/32",
+        "-m", "comment", "--comment", f"{owner}:hairpin",
+        "-j", "SNAT", "--to-source", gateway,
+    ]
+
+
 def reconcile_external_ip_attachment(
     parent: dict[str, Any], subnet: dict[str, Any], attachment: dict[str, Any]
 ) -> bool:
@@ -462,6 +506,11 @@ def reconcile_external_ip_attachment(
     if _run([*prefix, "-C", "PREROUTING", *nat_rule], check=False).returncode != 0:
         raise ExternalIPProviderError("ExternalIP DNAT rule did not converge")
 
+    hairpin_snat_rule = _tenant_hairpin_snat_rule(attachment, subnet)
+    changed = _ensure_iptables_rule(
+        "nat", "POSTROUTING", hairpin_snat_rule, insert=True, namespace=namespace
+    ) or changed
+
     changed = _ensure_external_forwarding_chain() or changed
     inbound, outbound = _forwarding_rules(attachment)
     changed = _ensure_iptables_rule("filter", EXTERNAL_FORWARD_CHAIN, inbound, insert=True) or changed
@@ -481,7 +530,9 @@ def reconcile_external_ip_attachment(
     return changed
 
 
-def delete_external_ip_attachment(attachment: dict[str, Any]) -> bool:
+def delete_external_ip_attachment(
+    attachment: dict[str, Any], subnet: dict[str, Any]
+) -> bool:
     context = attachment["context"]
     provider = attachment["provider"]
     external_ip = _ipv4(context["external_ip"]["address"], "ExternalIP address")
@@ -491,9 +542,13 @@ def delete_external_ip_attachment(attachment: dict[str, Any]) -> bool:
 
     prefix = ["ip", "netns", "exec", namespace, "iptables", "-w", "-t", "nat"]
     nat_rule = _dnat_rule(owner, external_ip, context["destination"]["address"])
+    hairpin_snat_rule = _tenant_hairpin_snat_rule(attachment, subnet)
     if network.namespace_exists(namespace):
         changed = _delete_iptables_rule(
             "nat", "PREROUTING", nat_rule, namespace=namespace
+        ) or changed
+        changed = _delete_iptables_rule(
+            "nat", "POSTROUTING", hairpin_snat_rule, namespace=namespace
         ) or changed
 
     inbound, outbound = _forwarding_rules(attachment)

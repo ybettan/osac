@@ -3315,7 +3315,7 @@ def test_external_ip_attachment_delete_failure_retains_saved_state(tmp_path, mon
         ATTACHMENT_UID, ATTACHMENT_FULFILLMENT_ID, TENANT_ONE, context, "eth0"
     )
 
-    def fail_delete(_entry):
+    def fail_delete(_entry, _subnet):
         raise agentless_net_state.NetworkCommandError("route withdrawal failed")
 
     monkeypatch.setattr(

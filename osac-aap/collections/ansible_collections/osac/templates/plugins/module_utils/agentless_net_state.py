@@ -3548,6 +3548,7 @@ class StateStore:
             return existing, existing is not None
 
         with self._resource_locked(virtual_network_uid):
+            deleting_subnet = None
             with self._locked_database(create=True) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
@@ -3560,6 +3561,13 @@ class StateStore:
                     self._require_attachment_ownership(
                         deleting, fulfillment_id, tenant_id
                     )
+                    deleting_subnet = (
+                        self._subnet_for_uid(connection, deleting["subnet_uid"])
+                        if deleting["subnet_uid"] is not None
+                        else None
+                    )
+                    if deleting["subnet_uid"] is not None and deleting_subnet is None:
+                        raise StateError("ExternalIPAttachment Subnet is missing")
                     deleting = self._write_attachment_phase(
                         connection, uid, deleting, "deleting"
                     )
@@ -3571,7 +3579,9 @@ class StateStore:
 
             try:
                 with _with_firewall_lock(self.firewall_lock_path):
-                    agentless_net_external_ip.delete_external_ip_attachment(deleting)
+                    agentless_net_external_ip.delete_external_ip_attachment(
+                        deleting, deleting_subnet
+                    )
             except NetworkCommandError as error:
                 raise RetryableStateError(str(error)) from error
 

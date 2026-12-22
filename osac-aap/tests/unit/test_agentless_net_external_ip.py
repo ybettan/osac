@@ -51,6 +51,17 @@ def attachment_state():
     }
 
 
+def attachment_subnet():
+    return {
+        "uid": "22222222-2222-4222-8222-222222222222",
+        "virtual_network_uid": "11111111-1111-4111-8111-111111111111",
+        "vlan_interface": "s0123456789ab",
+        "ipv4_cidr": "10.0.1.0/24",
+        "ipam": {"gateway_ipv4": "10.0.1.1"},
+        "phase": "ready",
+    }
+
+
 def test_forwarding_rules_are_address_and_interface_scoped():
     inbound, outbound = external_ip._forwarding_rules(attachment_state())
 
@@ -72,7 +83,7 @@ def test_attach_installs_whole_address_dnat_before_external_route(monkeypatch):
         "uid": attachment["virtual_network_uid"],
         "namespace_name": attachment["provider"]["namespace_name"],
     }
-    subnet = {"vlan_interface": "s0123456789ab", "virtual_network_uid": parent["uid"], "phase": "ready"}
+    subnet = attachment_subnet()
 
     monkeypatch.setattr(external_ip, "_validate_parent", lambda *_args: None)
     monkeypatch.setattr(network, "namespace_exists", lambda _namespace: True)
@@ -90,8 +101,8 @@ def test_attach_installs_whole_address_dnat_before_external_route(monkeypatch):
     monkeypatch.setattr(external_ip, "_run", run)
     monkeypatch.setattr(external_ip, "_ensure_external_forwarding_chain", lambda: events.append(("chain",)) or True)
 
-    def ensure_rule(table, chain, rule, *, insert):
-        events.append(("rule", table, chain, rule, insert))
+    def ensure_rule(table, chain, rule, *, insert, namespace=None):
+        events.append(("rule", table, chain, rule, insert, namespace))
         return True
 
     monkeypatch.setattr(external_ip, "_ensure_iptables_rule", ensure_rule)
@@ -103,6 +114,19 @@ def test_attach_installs_whole_address_dnat_before_external_route(monkeypatch):
     assert "-d" in dnat and f"{EXTERNAL_IP}/32" in dnat
     assert "-p" not in dnat and "--dport" not in dnat
     assert dnat.index("-j") < dnat.index("DNAT")
+    hairpin = next(
+        event for event in events
+        if event[0] == "rule" and event[1:3] == ("nat", "POSTROUTING")
+    )
+    assert hairpin[3] == [
+        "-s", "10.0.1.0/24", "-o", "s0123456789ab",
+        "-d", f"{TARGET_IP}/32",
+        "-m", "conntrack", "--ctstate", "DNAT",
+        "--ctorigdst", f"{EXTERNAL_IP}/32",
+        "-m", "comment", "--comment", f"osac-eia:{ATTACHMENT_UID}:hairpin",
+        "-j", "SNAT", "--to-source", "10.0.1.1",
+    ]
+    assert hairpin[4:] == (True, "osacvn-test")
     assert next(i for i, event in enumerate(events) if event[0] == "route") > max(
         i for i, event in enumerate(events) if event[0] == "rule"
     )
@@ -124,12 +148,14 @@ def test_detach_withdraws_route_before_removing_rules_and_conntrack(monkeypatch)
     monkeypatch.setattr(external_ip, "_cleanup_empty_external_chain", lambda: events.append(("chain",)) or True)
     monkeypatch.setattr(network, "namespace_exists", lambda _namespace: True)
 
-    assert external_ip.delete_external_ip_attachment(attachment) is True
-    assert [event[0] for event in events] == ["route", "rule", "rule", "rule", "conntrack", "chain"]
+    assert external_ip.delete_external_ip_attachment(attachment, attachment_subnet()) is True
+    assert [event[0] for event in events] == ["route", "rule", "rule", "rule", "rule", "conntrack", "chain"]
     assert events[0] == ("route", EXTERNAL_IP, NEXT_HOP)
     assert events[1][1:3] == ("nat", "PREROUTING")
+    assert events[2][1:3] == ("nat", "POSTROUTING")
+    assert events[2][3][-2:] == ["--to-source", "10.0.1.1"]
+    assert events[3][4] is None and events[4][4] is None
     assert events[1][4] == attachment["provider"]["namespace_name"]
-    assert events[2][4] is None and events[3][4] is None
 
 
 def test_detach_removes_dnat_from_saved_virtual_network_namespace(monkeypatch):
@@ -139,7 +165,10 @@ def test_detach_removes_dnat_from_saved_virtual_network_namespace(monkeypatch):
         "-d", f"{EXTERNAL_IP}/32", "-m", "comment", "--comment",
         f"osac-eia:{ATTACHMENT_UID}:dnat", "-j", "DNAT", "--to-destination", TARGET_IP,
     ]
-    present = {(namespace, "nat", "PREROUTING", tuple(nat_rule))}
+    present = {
+        (namespace, "nat", "PREROUTING", tuple(nat_rule)),
+        (namespace, "nat", "POSTROUTING", tuple(external_ip._tenant_hairpin_snat_rule(attachment, attachment_subnet()))),
+    }
     commands = []
 
     def run(command, *, check=True):
@@ -168,13 +197,16 @@ def test_detach_removes_dnat_from_saved_virtual_network_namespace(monkeypatch):
     monkeypatch.setattr(external_ip, "_cleanup_empty_external_chain", lambda: False)
     monkeypatch.setattr(network, "namespace_exists", lambda _namespace: True)
 
-    external_ip.delete_external_ip_attachment(attachment)
+    external_ip.delete_external_ip_attachment(attachment, attachment_subnet())
 
     assert not present
     assert commands[0][:8] == [
         "ip", "netns", "exec", namespace, "iptables", "-w", "-t", "nat"
     ]
     assert commands[1][8:10] == ["-D", "PREROUTING"]
+    assert commands[2][8:10] == ["-C", "PREROUTING"]
+    assert commands[3][8:11] == ["-C", "POSTROUTING", "-s"]
+    assert commands[4][8:10] == ["-D", "POSTROUTING"]
 
 
 def test_route_helper_rejects_a_different_saved_next_hop(monkeypatch):
