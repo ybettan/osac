@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"slices"
 	"sort"
@@ -2028,9 +2029,12 @@ func (r *StorageReconciler) mapClusterOrderToTenant(ctx context.Context, obj cli
 	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(tenant)}}
 }
 
-// getClusterKubeconfig retrieves the admin kubeconfig for a CaaS cluster by
-// reading the HostedControlPlane's kubeConfig Secret reference. Returns nil
-// without error if the HostedControlPlane or Secret is not yet available.
+// getClusterKubeconfig retrieves the in-hub admin kubeconfig for a CaaS
+// cluster. The public admin kubeconfig becomes unreachable once Cluster
+// deletion removes the automatic API ExternalIPAttachment, so use the
+// service-network admin kubeconfig and point it at the in-hub kube-apiserver
+// Service. Returns nil without error while the hosted control plane or its
+// kubeconfig is not yet available.
 func (r *StorageReconciler) getClusterKubeconfig(ctx context.Context, clusterOrder *v1alpha1.ClusterOrder) ([]byte, error) {
 	log := ctrllog.FromContext(ctx)
 	ref := clusterOrder.Status.ClusterReference
@@ -2055,33 +2059,65 @@ func (r *StorageReconciler) getClusterKubeconfig(ctx context.Context, clusterOrd
 		return nil, nil
 	}
 
-	if hcp.Status.KubeConfig == nil || hcp.Status.KubeConfig.Name == "" {
-		log.Info("HostedControlPlane kubeConfig reference not yet populated",
-			"clusterOrder", clusterOrder.Name, "hostedControlPlane", hcp.Name)
+	service := &corev1.Service{}
+	if err := r.Get(ctx, types.NamespacedName{
+		Namespace: hcpNamespace,
+		Name:      "kube-apiserver",
+	}, service); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return nil, fmt.Errorf("get HostedControlPlane kube-apiserver Service: %w", err)
+		}
+		log.Info("HostedControlPlane kube-apiserver Service not found", "clusterOrder", clusterOrder.Name,
+			"namespace", hcpNamespace)
 		return nil, nil
 	}
+	if len(service.Spec.Ports) == 0 || service.Spec.Ports[0].Port == 0 {
+		log.Info("HostedControlPlane kube-apiserver Service has no port", "clusterOrder", clusterOrder.Name,
+			"namespace", hcpNamespace)
+		return nil, nil
+	}
+	port := service.Spec.Ports[0].Port
 
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{
 		Namespace: hcpNamespace,
-		Name:      hcp.Status.KubeConfig.Name,
+		Name:      serviceNetworkKubeconfig,
 	}, secret); err != nil {
 		if client.IgnoreNotFound(err) != nil {
-			return nil, fmt.Errorf("get kubeconfig Secret %s/%s: %w", hcpNamespace, hcp.Status.KubeConfig.Name, err)
+			return nil, fmt.Errorf("get service-network kubeconfig Secret %s/%s: %w", hcpNamespace, serviceNetworkKubeconfig, err)
 		}
-		log.Info("kubeconfig Secret not found", "clusterOrder", clusterOrder.Name,
-			"secret", hcp.Status.KubeConfig.Name, "namespace", hcpNamespace)
+		log.Info("service-network kubeconfig Secret not found", "clusterOrder", clusterOrder.Name,
+			"secret", serviceNetworkKubeconfig, "namespace", hcpNamespace)
 		return nil, nil
 	}
 
-	kubeconfig, exists := secret.Data[hcp.Status.KubeConfig.Key]
+	kubeconfig, exists := secret.Data["kubeconfig"]
 	if !exists || len(kubeconfig) == 0 {
-		log.Info("kubeconfig key missing or empty in Secret", "clusterOrder", clusterOrder.Name,
-			"secret", secret.Name, "key", hcp.Status.KubeConfig.Key)
+		log.Info("service-network kubeconfig key missing or empty in Secret", "clusterOrder", clusterOrder.Name,
+			"secret", secret.Name, "key", "kubeconfig")
 		return nil, nil
 	}
 
-	return kubeconfig, nil
+	config, err := clientcmd.Load(kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("parse service-network kubeconfig: %w", err)
+	}
+	for _, cluster := range config.Clusters {
+		if cluster == nil {
+			continue
+		}
+		serverURL, parseErr := url.Parse(cluster.Server)
+		if parseErr != nil || serverURL.Hostname() != "kube-apiserver" {
+			continue
+		}
+		cluster.Server = fmt.Sprintf("https://kube-apiserver.%s.svc:%d", hcpNamespace, port)
+		cluster.TLSServerName = ""
+	}
+	updated, err := clientcmd.Write(*config)
+	if err != nil {
+		return nil, fmt.Errorf("serialize in-hub guest kubeconfig: %w", err)
+	}
+	return updated, nil
 }
 
 // handleCSPStorageOnboarding evaluates CSP-managed StorageClass onboarding for

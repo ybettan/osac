@@ -3637,12 +3637,21 @@ var _ = Describe("Storage Controller", func() {
 			}
 		})
 
-		It("should return kubeconfig from HostedControlPlane Secret reference", func() {
-			kubeconfigData := []byte("apiVersion: v1\nclusters: []\n")
+		It("should return the in-hub service-network kubeconfig rewritten to the kube-apiserver Service", func() {
+			kubeconfig := clientcmdapi.NewConfig()
+			kubeconfig.Clusters["guest"] = &clientcmdapi.Cluster{
+				Server:        "https://kube-apiserver:6443",
+				TLSServerName: "kube-apiserver",
+			}
+			kubeconfig.AuthInfos["admin"] = &clientcmdapi.AuthInfo{Token: "fixture-token"}
+			kubeconfig.Contexts["guest"] = &clientcmdapi.Context{Cluster: "guest", AuthInfo: "admin"}
+			kubeconfig.CurrentContext = "guest"
+			kubeconfigData, err := clientcmd.Write(*kubeconfig)
+			Expect(err).NotTo(HaveOccurred())
 
 			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "admin-kubeconfig",
+					Name:      serviceNetworkKubeconfig,
 					Namespace: hcpNamespace,
 				},
 				Data: map[string][]byte{
@@ -3652,6 +3661,15 @@ var _ = Describe("Storage Controller", func() {
 			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
 
+			apiService := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver", Namespace: hcpNamespace},
+				Spec: corev1.ServiceSpec{
+					Ports: []corev1.ServicePort{{Port: 6443}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, apiService)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, apiService) })
+
 			hcp := &hypershiftv1beta1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      hcName,
@@ -3660,12 +3678,6 @@ var _ = Describe("Storage Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, hcp)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, hcp) })
-
-			hcp.Status.KubeConfig = &hypershiftv1beta1.KubeconfigSecretRef{
-				Name: "admin-kubeconfig",
-				Key:  "kubeconfig",
-			}
-			Expect(k8sClient.Status().Update(ctx, hcp)).To(Succeed())
 
 			co := newClusterOrder("caas-kc-valid", testNamespace, nil)
 			Expect(k8sClient.Create(ctx, co)).To(Succeed())
@@ -3683,7 +3695,13 @@ var _ = Describe("Storage Controller", func() {
 
 			result, err := r.getClusterKubeconfig(ctx, co)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(kubeconfigData))
+			Expect(result).NotTo(BeEmpty())
+			parsed, err := clientcmd.Load(result)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsed.Clusters["guest"].Server).To(Equal(
+				"https://kube-apiserver." + hcpNamespace + ".svc:6443"))
+			Expect(parsed.Clusters["guest"].TLSServerName).To(BeEmpty())
+			Expect(parsed.AuthInfos["admin"].Token).To(Equal("fixture-token"))
 		})
 
 		It("should return nil when ClusterReference is nil", func() {
@@ -3721,12 +3739,19 @@ var _ = Describe("Storage Controller", func() {
 			Expect(result).To(BeNil())
 		})
 
-		It("should return nil when kubeconfig Secret does not exist", func() {
+		It("should return nil when service-network kubeconfig Secret does not exist", func() {
 			hcpNsNoSecret := hcNamespace + "-test-hcp-no-secret"
 			nsNoSecret := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hcpNsNoSecret}}
 			if err := k8sClient.Create(ctx, nsNoSecret); err != nil {
 				Expect(client.IgnoreAlreadyExists(err)).To(Succeed())
 			}
+
+			apiService := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver", Namespace: hcpNsNoSecret},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 6443}}},
+			}
+			Expect(k8sClient.Create(ctx, apiService)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, apiService) })
 
 			hcp := &hypershiftv1beta1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
@@ -3736,12 +3761,6 @@ var _ = Describe("Storage Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, hcp)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, hcp) })
-
-			hcp.Status.KubeConfig = &hypershiftv1beta1.KubeconfigSecretRef{
-				Name: "nonexistent-secret",
-				Key:  "kubeconfig",
-			}
-			Expect(k8sClient.Status().Update(ctx, hcp)).To(Succeed())
 
 			co := newClusterOrder("caas-kc-no-secret", testNamespace, nil)
 			Expect(k8sClient.Create(ctx, co)).To(Succeed())
@@ -3757,6 +3776,40 @@ var _ = Describe("Storage Controller", func() {
 				nil, nil, pollInterval, provisioning.DefaultMaxJobHistory,
 			)
 
+			result, err := r.getClusterKubeconfig(ctx, co)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(BeNil())
+		})
+
+		It("should return nil when the kube-apiserver Service does not exist", func() {
+			hcpNsNoService := hcNamespace + "-test-hcp-no-service"
+			nsNoService := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hcpNsNoService}}
+			if err := k8sClient.Create(ctx, nsNoService); err != nil {
+				Expect(client.IgnoreAlreadyExists(err)).To(Succeed())
+			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: serviceNetworkKubeconfig, Namespace: hcpNsNoService},
+				Data:       map[string][]byte{"kubeconfig": []byte("apiVersion: v1\nclusters: []\n")},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+			hcp := &hypershiftv1beta1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp-no-service", Namespace: hcpNsNoService},
+			}
+			Expect(k8sClient.Create(ctx, hcp)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, hcp) })
+			co := newClusterOrder("caas-kc-no-service", testNamespace, nil)
+			Expect(k8sClient.Create(ctx, co)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, co) })
+			co.Status.ClusterReference = &v1alpha1.ClusterOrderClusterReferenceType{
+				Namespace: hcNamespace, HostedClusterName: "test-hcp-no-service",
+			}
+			Expect(k8sClient.Status().Update(ctx, co)).To(Succeed())
+
+			r := NewStorageReconciler(
+				testMcManager, testNamespace, mcmanager.LocalCluster,
+				nil, nil, pollInterval, provisioning.DefaultMaxJobHistory,
+			)
 			result, err := r.getClusterKubeconfig(ctx, co)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(BeNil())
@@ -3843,9 +3896,9 @@ var _ = Describe("Storage Controller", func() {
 		}
 
 		// createCaaSKubeconfig gives the ClusterOrder a ClusterReference, a
-		// HostedControlPlane and its admin-kubeconfig Secret so that
-		// getClusterKubeconfig returns bytes. It waits until the cached client
-		// sees all three.
+		// HostedControlPlane, its kube-apiserver Service, and the in-hub
+		// service-network kubeconfig Secret so getClusterKubeconfig returns
+		// bytes. It waits until the cached client sees them all.
 		var createCaaSKubeconfigWithData func(co *v1alpha1.ClusterOrder, suffix string, kubeconfig []byte)
 		createCaaSKubeconfig := func(co *v1alpha1.ClusterOrder, suffix string) {
 			createCaaSKubeconfigWithData(co, suffix, []byte("apiVersion: v1\nclusters: []\n"))
@@ -3861,12 +3914,21 @@ var _ = Describe("Storage Controller", func() {
 			}
 
 			secret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: "admin-kubeconfig", Namespace: hcpNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: serviceNetworkKubeconfig, Namespace: hcpNamespace},
 				Data:       map[string][]byte{"kubeconfig": kubeconfig},
 			}
 			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, secret))).To(Succeed())
+			})
+
+			apiService := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver", Namespace: hcpNamespace},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 6443}}},
+			}
+			Expect(k8sClient.Create(ctx, apiService)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, apiService))).To(Succeed())
 			})
 
 			hcp := &hypershiftv1beta1.HostedControlPlane{
@@ -3876,11 +3938,6 @@ var _ = Describe("Storage Controller", func() {
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, hcp))).To(Succeed())
 			})
-			hcp.Status.KubeConfig = &hypershiftv1beta1.KubeconfigSecretRef{
-				Name: "admin-kubeconfig",
-				Key:  "kubeconfig",
-			}
-			Expect(k8sClient.Status().Update(ctx, hcp)).To(Succeed())
 
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
 			co.Status.ClusterReference = &v1alpha1.ClusterOrderClusterReferenceType{
@@ -3892,7 +3949,8 @@ var _ = Describe("Storage Controller", func() {
 			Eventually(func(g Gomega) {
 				cachedHCP := &hypershiftv1beta1.HostedControlPlane{}
 				g.Expect(indexedClient.Get(ctx, client.ObjectKeyFromObject(hcp), cachedHCP)).To(Succeed())
-				g.Expect(cachedHCP.Status.KubeConfig).NotTo(BeNil())
+				cachedService := &corev1.Service{}
+				g.Expect(indexedClient.Get(ctx, client.ObjectKeyFromObject(apiService), cachedService)).To(Succeed())
 				cachedSecret := &corev1.Secret{}
 				g.Expect(indexedClient.Get(ctx, client.ObjectKeyFromObject(secret), cachedSecret)).To(Succeed())
 				cachedCO := &v1alpha1.ClusterOrder{}
@@ -5279,12 +5337,20 @@ var _ = Describe("Storage Controller", func() {
 				}
 			}
 			kubeconfigSecret := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: "admin-kubeconfig", Namespace: hcpNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: serviceNetworkKubeconfig, Namespace: hcpNamespace},
 				Data:       map[string][]byte{"kubeconfig": []byte("apiVersion: v1\nclusters: []\n")},
 			}
 			Expect(k8sClient.Create(ctx, kubeconfigSecret)).To(Succeed())
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, kubeconfigSecret))).To(Succeed())
+			})
+			apiService := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver", Namespace: hcpNamespace},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 6443}}},
+			}
+			Expect(k8sClient.Create(ctx, apiService)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, apiService))).To(Succeed())
 			})
 			hcp := &hypershiftv1beta1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: hcName, Namespace: hcpNamespace},
@@ -5293,8 +5359,6 @@ var _ = Describe("Storage Controller", func() {
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, hcp))).To(Succeed())
 			})
-			hcp.Status.KubeConfig = &hypershiftv1beta1.KubeconfigSecretRef{Name: "admin-kubeconfig", Key: "kubeconfig"}
-			Expect(k8sClient.Status().Update(ctx, hcp)).To(Succeed())
 
 			tenantName := "caas-prov-kind"
 			createReadyTenantForStorage(ctx, tenantName, testNamespace)
