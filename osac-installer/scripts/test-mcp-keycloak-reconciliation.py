@@ -858,6 +858,68 @@ printf '%s\\n' "$*" >> "$OC_LOG"
             )
         )
 
+    def test_keycloak_route_hook_reconciles_after_route_becomes_reencrypt(self) -> None:
+        """A passthrough-to-reencrypt upgrade needs the post-upgrade hook.
+
+        The pre-upgrade Job runs before Helm applies the new Route termination
+        mode and sees the old passthrough Route, so it skips the CA patch. The
+        same Job must also run post-upgrade to add destinationCACertificate
+        after Helm applies the reencrypt Route.
+        """
+        if not shutil.which("helm"):
+            self.skipTest("helm is required to render the chart contract")
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is required to inspect rendered chart resources")
+        rendered = subprocess.run(
+            [
+                "helm",
+                "template",
+                "osac-infra",
+                str(INSTALLER / "charts/osac-infra"),
+                "--values",
+                str(INSTALLER / "values/dev/kind-infra.yaml"),
+                "--set",
+                "keycloak.route.publicIngress=true",
+                "--api-versions",
+                "route.openshift.io/v1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        documents = [doc for doc in yaml.safe_load_all(rendered.stdout) if isinstance(doc, dict)]
+        route = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Route"
+            and doc.get("metadata", {}).get("name") == "keycloak"
+            and doc.get("metadata", {}).get("namespace") == "keycloak"
+        )
+        self.assertEqual(route["spec"]["tls"]["termination"], "reencrypt")
+        name = "osac-infra-patch-keycloak-route"
+        job = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Job" and doc.get("metadata", {}).get("name") == name
+        )
+        annotations = job["metadata"]["annotations"]
+        self.assertEqual(
+            set(annotations["helm.sh/hook"].split(",")),
+            {"post-install", "pre-upgrade", "post-upgrade"},
+        )
+        wait_job = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Job" and doc.get("metadata", {}).get("name") == "osac-infra-wait-keycloak"
+        )
+        self.assertLessEqual(
+            int(annotations["helm.sh/hook-weight"]),
+            int(wait_job["metadata"]["annotations"]["helm.sh/hook-weight"]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

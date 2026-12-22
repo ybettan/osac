@@ -1,7 +1,8 @@
 {{- if and .Values.keycloak.enabled .Values.keycloak.route.publicIngress .Values.caIssuer.enabled }}
 # This hook patches the Keycloak Route to set destinationCACertificate for reencrypt TLS mode.
-# Uses pre-upgrade (not post-upgrade) to apply the CA cert before the Route is accessed during
-# upgrade, ensuring the reencrypt termination is properly configured when Keycloak starts.
+# Pre-upgrade refreshes an already-reencrypt Route before Keycloak restarts. Post-upgrade
+# also runs after Helm applies the Route, because a passthrough-to-reencrypt upgrade still
+# sees the old passthrough termination in the pre-upgrade phase and skips the patch there.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -84,7 +85,7 @@ metadata:
   labels:
     {{- include "osac-infra.hookLabels" . | nindent 4 }}
   annotations:
-    "helm.sh/hook": post-install,pre-upgrade
+    "helm.sh/hook": post-install,pre-upgrade,post-upgrade
     "helm.sh/hook-delete-policy": before-hook-creation
     "helm.sh/hook-weight": "15"
 spec:
