@@ -136,6 +136,7 @@ LAB_EDGE_GATEWAY="${LAB_EDGE_GATEWAY:-192.168.186.1}"
 LAB_EDGE_ROUTER_ADDRESS="${LAB_EDGE_ROUTER_ADDRESS:-192.168.186.40}"
 LAB_EDGE_ROUTER_INTERFACE="${LAB_EDGE_ROUTER_INTERFACE:-eth2}"
 LAB_EDGE_BRIDGE="${LAB_EDGE_BRIDGE:-br-lab-edge}"
+LAB_EDGE_NAT_MARK="${LAB_EDGE_NAT_MARK:-0x9167}"
 MGMT_NODE_NAME=""
 
 resolve_runtime_source() {
@@ -1076,9 +1077,16 @@ ip route replace "$fabric_subnet" via "$node_address" dev eth1
         sudo ip route add "$FABRIC_SUBNET" via "$LAB_EDGE_ROUTER_ADDRESS" dev "$LAB_EDGE_BRIDGE" \
             || die "Could not route the fabric subnet via the lab-edge router"
     fi
+    sudo iptables -t mangle -C PREROUTING -i "$LAB_EDGE_BRIDGE" -j MARK --set-xmark "${LAB_EDGE_NAT_MARK}/0xffffffff" >/dev/null 2>&1 \
+        || sudo iptables -t mangle -A PREROUTING -i "$LAB_EDGE_BRIDGE" -j MARK --set-xmark "${LAB_EDGE_NAT_MARK}/0xffffffff" \
+        || die "Could not mark outer lab-edge traffic for masquerading"
     for route_spec in 192.0.2.0/30 198.18.0.0/24 "$FABRIC_SUBNET"; do
-        sudo iptables -t nat -C POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE >/dev/null 2>&1 \
-            || sudo iptables -t nat -A POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE \
+        # Replace any older broad rule that also masqueraded fabric-bridged
+        # traffic on the host bridge. Only traffic arriving from the lab-edge
+        # router needs outer-edge translation before leaving the host.
+        sudo iptables -t nat -D POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE >/dev/null 2>&1 || true
+        sudo iptables -t nat -C POSTROUTING -s "$route_spec" -m mark --mark "$LAB_EDGE_NAT_MARK" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE >/dev/null 2>&1 \
+            || sudo iptables -t nat -A POSTROUTING -s "$route_spec" -m mark --mark "$LAB_EDGE_NAT_MARK" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE \
             || die "Could not install the outer lab-edge NAT for ${route_spec}"
     done
     docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
