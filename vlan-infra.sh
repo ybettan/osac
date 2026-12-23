@@ -1766,7 +1766,7 @@ restore_netnode_download_network() {
 }
 
 prepare_containerlab_net_node() {
-    local public_key authorized_exists package_log bridge_status
+    local public_key authorized_exists package_log bridge_status original_default
     local -a provider_packages=(iptables iproute2 python3 openssh sudo conntrack-tools procps iputils dnsmasq supervisor)
     if [[ "$SUITE_USES_EXTERNAL_ROUTING" == true ]]; then
         provider_packages+=(frr frr-openrc openrc)
@@ -1790,6 +1790,7 @@ prepare_containerlab_net_node() {
             info "The isolated Containerlab network has no package-repository egress; retrying through the Docker bridge."
             bridge_status="$(docker inspect -f '{{if index .NetworkSettings.Networks "bridge"}}true{{else}}false{{end}}' "$CONTAINERLAB_NET_NODE")" \
                 || die "Could not inspect the Containerlab node network attachments"
+            original_default="$(docker exec "$CONTAINERLAB_NET_NODE" sh -c 'ip route show default | head -n 1' 2>/dev/null || true)"
             if [[ "$bridge_status" != true ]]; then
                 docker network connect \
                     --driver-opt=com.docker.network.endpoint.ifname=net-download \
@@ -1797,11 +1798,29 @@ prepare_containerlab_net_node() {
                     || die "Could not temporarily connect the test network node to the Docker bridge"
                 NETNODE_DOCKER_BRIDGE_ATTACHED_BY_RUN=true
             fi
+            if ! docker exec "$CONTAINERLAB_NET_NODE" ip route replace default via 172.17.0.1 dev net-download >/dev/null; then
+                if [[ -n "$original_default" ]]; then
+                    docker exec "$CONTAINERLAB_NET_NODE" sh -c 'ip route replace $1' sh "$original_default" >/dev/null 2>&1 || true
+                fi
+                restore_netnode_download_network || true
+                die "Could not route temporary package downloads through the Docker bridge"
+            fi
             if ! docker exec "$CONTAINERLAB_NET_NODE" apk add --no-cache \
                 "${provider_packages[@]}" >"$package_log" 2>&1; then
+                if [[ -n "$original_default" ]]; then
+                    docker exec "$CONTAINERLAB_NET_NODE" sh -c 'ip route replace $1' sh "$original_default" >/dev/null 2>&1 || true
+                else
+                    docker exec "$CONTAINERLAB_NET_NODE" ip route del default dev net-download >/dev/null 2>&1 || true
+                fi
                 tail -n 20 "$package_log" >&2
                 restore_netnode_download_network || true
                 die "Could not install the AgentlessNet provider prerequisites on the Containerlab network node"
+            fi
+            if [[ -n "$original_default" ]]; then
+                docker exec "$CONTAINERLAB_NET_NODE" sh -c 'ip route replace $1' sh "$original_default" >/dev/null 2>&1 \
+                    || die "Could not restore the network node default route"
+            else
+                docker exec "$CONTAINERLAB_NET_NODE" ip route del default dev net-download >/dev/null 2>&1 || true
             fi
             restore_netnode_download_network \
                 || die "Could not disconnect the temporary Docker bridge from the Containerlab network node"
