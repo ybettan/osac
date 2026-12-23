@@ -4833,6 +4833,9 @@ resolve_osac_domains
     host_entry = function_block("ensure_hub_host_api_entry", "ensure_hub_primary_on_fabric")
     assert 'api_host="api.${base_domain}"' in host_entry
     assert 'api_int_host="api-int.${base_domain}"' in host_entry
+    primary = function_block("ensure_hub_primary_on_fabric", "ensure_netnode_hub_gateway")
+    assert 'dns=${address};' in primary
+    assert 'ignore-auto-dns=true' in primary
     hub_dns = function_block("ensure_hub_fabric_dns", "ensure_hub_host_api_entry")
     assert "local=/${base_domain}/" in hub_dns
     assert "oc delete pods -n openshift-dns" in hub_dns

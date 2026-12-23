@@ -1388,6 +1388,8 @@ mtu=1500
 method=manual
 address1=${address}/24
 gateway=${gateway}
+dns=${address};
+ignore-auto-dns=true
 may-fail=false
 
 [ipv6]
