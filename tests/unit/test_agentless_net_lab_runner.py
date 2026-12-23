@@ -4745,3 +4745,12 @@ ensure_hub_primary_on_fabric
     secondary = next(i for i in interfaces
                      if i.find("mac").attrib["address"] == "52:54:00:fa:00:10")
     assert secondary.find("source").attrib == {"bridge": "br-osac-fabric"}
+
+
+def test_netnode_package_retry_temporarily_routes_through_docker_bridge() -> None:
+    block = function_block("prepare_containerlab_net_node", "prepare_containerlab_frr")
+    route = block.index("ip route replace default via 172.17.0.1 dev net-download")
+    retry = block.index("apk add --no-cache", block.index("retrying through the Docker bridge"))
+    restore = block.index("sh -c 'ip route replace $1'", retry)
+    disconnect = block.index("restore_netnode_download_network", restore)
+    assert block.index("docker network connect") < route < retry < restore < disconnect
