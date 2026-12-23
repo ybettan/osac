@@ -4432,7 +4432,7 @@ def test_resolve_mgmt_network_separates_admin_and_hub_primary(tmp_path):
         "#!/bin/sh\n"
         'case "$*" in\n'
         '  "net-info test-infra-admin-agentless-lab-mgmt") printf "Name: test-infra-admin-agentless-lab-mgmt\\nActive: yes\\nBridge: br-osac-admin\\n" ;;\n'
-        '  "net-dumpxml test-infra-admin-agentless-lab-mgmt") printf "%s\\n" "<network><forward mode=\'isolated\'/><bridge name=\'br-osac-admin\'/><ip family=\'ipv4\' address=\'192.168.188.1\' prefix=\'24\'/></network>" ;;\n'
+        '  "net-dumpxml test-infra-admin-agentless-lab-mgmt") printf "%s\\n" "<network><bridge name=\'br-osac-admin\'/><ip family=\'ipv4\' address=\'192.168.188.1\' prefix=\'24\'/></network>" ;;\n'
         '  "net-info test-infra-net-agentless-lab-mgmt") printf "Name: test-infra-net-agentless-lab-mgmt\\nActive: yes\\nBridge: br-agentles\\n" ;;\n'
         '  "net-dumpxml test-infra-net-agentless-lab-mgmt") printf "%s\\n" "<network><bridge name=\'br-agentles\'/><ip family=\'ipv4\' address=\'192.168.162.1\' prefix=\'24\'><dhcp><range start=\'192.168.162.128\' end=\'192.168.162.254\'/></dhcp></ip></network>" ;;\n'
         "  *) exit 1 ;;\n"
