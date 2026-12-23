@@ -4754,3 +4754,10 @@ def test_netnode_package_retry_temporarily_routes_through_docker_bridge() -> Non
     restore = block.index("sh -c 'ip route replace $1'", retry)
     disconnect = block.index("restore_netnode_download_network", restore)
     assert block.index("docker network connect") < route < retry < restore < disconnect
+
+
+def test_outer_edge_nat_only_matches_traffic_from_the_lab_edge_bridge() -> None:
+    block = function_block("ensure_upstream_router_edge_and_isolation", "ensure_fabric_provisioning_dns")
+    assert '-D POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
+    assert '-A PREROUTING -i "$LAB_EDGE_BRIDGE" -j MARK' in block
+    assert 'POSTROUTING -s "$route_spec" -m mark --mark "$LAB_EDGE_NAT_MARK" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
