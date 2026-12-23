@@ -103,6 +103,9 @@ ADMIN_SWITCH_TWO_ADDRESS="${ADMIN_SWITCH_TWO_ADDRESS:-${ADMIN_PREFIX}.12}"
 ADMIN_NETNODE_ADDRESS="${ADMIN_NETNODE_ADDRESS:-${ADMIN_PREFIX}.30}"
 ADMIN_NETNODE_SSH_PORT="${ADMIN_NETNODE_SSH_PORT:-2222}"
 SECONDARY_LIBVIRT_NET="${SECONDARY_LIBVIRT_NET:-test-infra-secondary-network-${MGMT_CLONE_NAME}}"
+HUB_PRIMARY_ADDRESS="${HUB_PRIMARY_ADDRESS:-192.168.162.10}"
+HUB_HOST_ADDRESS="${HUB_HOST_ADDRESS:-192.168.162.2}"
+HUB_FABRIC_GATEWAY="${HUB_FABRIC_GATEWAY:-192.168.162.1}"
 
 # Dedicated fabric-facing path. The management network remains br-agentles;
 # the fabric default VLAN is attached to the hub through this L2-only host
@@ -628,7 +631,10 @@ PY
         local alias_addresses
         alias_addresses="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)"
         if [[ -n "$alias_addresses" ]]; then
-            die "Host fabric bridge ${FABRIC_BRIDGE} must remain L2-only without a host IP address"
+            # The host lab operator needs one fabric address to reach the hub
+            # API while all hub/tenant traffic uses the fabric path.
+            [[ "$alias_addresses" == *" inet ${HUB_HOST_ADDRESS}/24 "* ]] \
+                || die "Host fabric bridge ${FABRIC_BRIDGE} has an unexpected IPv4 address: ${alias_addresses}"
         fi
         local owner
         owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
@@ -767,6 +773,9 @@ ensure_admin_host_isolation() {
     done
     sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_HUB_ADDRESS/32" -d "$ADMIN_NETNODE_ADDRESS/32" -p tcp --dport "$ADMIN_NETNODE_SSH_PORT" -j ACCEPT
     sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_GATEWAY/32" -d "$ADMIN_NETNODE_ADDRESS/32" -p tcp --dport "$ADMIN_NETNODE_SSH_PORT" -j ACCEPT
+    for addr in "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS"; do
+        sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_NETNODE_ADDRESS/32" -d "$addr/32" -p tcp --dport 22 -j ACCEPT
+    done
     sudo iptables -A OSAC-ADMIN-FWD -j DROP
     sudo iptables -C FORWARD -i "$MGMT_BRIDGE" -o "$MGMT_BRIDGE" -j OSAC-ADMIN-FWD >/dev/null 2>&1 \
         || sudo iptables -I FORWARD 1 -i "$MGMT_BRIDGE" -o "$MGMT_BRIDGE" -j OSAC-ADMIN-FWD
@@ -804,9 +813,9 @@ hub_node_exec() {
 }
 
 ensure_host_fabric_bridge() {
-    local owner master
+    local owner master alias_addresses direction
     if ! ip link show "$FABRIC_BRIDGE" >/dev/null 2>&1; then
-        info "Creating the isolated L2 fabric bridge ${FABRIC_BRIDGE}..."
+        info "Creating the isolated fabric bridge ${FABRIC_BRIDGE}..."
         sudo ip link add "$FABRIC_BRIDGE" type bridge \
             || die "Could not create the host fabric bridge ${FABRIC_BRIDGE}"
         sudo ip link set dev "$FABRIC_BRIDGE" alias "$FABRIC_BRIDGE_OWNER_ALIAS" \
@@ -814,15 +823,17 @@ ensure_host_fabric_bridge() {
     fi
     owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
     if [[ -z "$owner" ]]; then
-        [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
-            || die "Refusing to claim host bridge ${FABRIC_BRIDGE} that already has an IPv4 address"
         sudo ip link set dev "$FABRIC_BRIDGE" alias "$FABRIC_BRIDGE_OWNER_ALIAS" \
             || die "Could not mark ownership of the host fabric bridge ${FABRIC_BRIDGE}"
     elif [[ "$owner" != "$FABRIC_BRIDGE_OWNER_ALIAS" ]]; then
         die "Refusing to use host fabric bridge ${FABRIC_BRIDGE} with unexpected owner ${owner}"
     fi
-    [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
-        || die "Host fabric bridge ${FABRIC_BRIDGE} must not have an IPv4 address"
+    alias_addresses="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)"
+    if [[ -n "$alias_addresses" && "$alias_addresses" != *" inet ${HUB_HOST_ADDRESS}/24 "* ]]; then
+        die "Host fabric bridge ${FABRIC_BRIDGE} has an unexpected IPv4 address: ${alias_addresses}"
+    fi
+    sudo ip addr replace "${HUB_HOST_ADDRESS}/24" dev "$FABRIC_BRIDGE" \
+        || die "Could not assign the host fabric operator address ${HUB_HOST_ADDRESS}/24"
     sudo ip link set dev "$FABRIC_BRIDGE" mtu 1500
     sudo ip link set dev "$FABRIC_BRIDGE" up
     master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
@@ -834,8 +845,9 @@ ensure_host_fabric_bridge() {
     fi
     sudo ip link set dev "$FABRIC_HUB_HOST_LINK" mtu 1500
     sudo ip link set dev "$FABRIC_HUB_HOST_LINK" up
+    sysctl -w "net.ipv4.conf.${FABRIC_BRIDGE}.rp_filter=0" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.conf.${LAB_EDGE_BRIDGE}.rp_filter=0" >/dev/null 2>&1 || true
     if [[ "$(sysctl -n net.bridge.bridge-nf-call-iptables 2>/dev/null || printf 0)" == 1 ]]; then
-        local direction
         for direction in --physdev-in --physdev-out; do
             sudo iptables -C FORWARD -m physdev --physdev-is-bridged \
                 "$direction" "$FABRIC_HUB_HOST_LINK" -j ACCEPT >/dev/null 2>&1 \
@@ -852,7 +864,7 @@ ensure_hub_fabric_attachment() {
     attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
         | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac { print $3; exit }')"
     if [[ -n "$attached_bridge" && "$attached_bridge" != "$FABRIC_BRIDGE" ]]; then
-        die "Hub interface ${FABRIC_HUB_MAC} is already attached to ${attached_bridge}; expected ${FABRIC_BRIDGE}"
+        die "Hub fabric interface ${FABRIC_HUB_MAC} is already attached to ${attached_bridge}; expected ${FABRIC_BRIDGE}"
     fi
     if [[ -z "$attached_bridge" ]]; then
         if virsh domiflist "$MGMT_VM_NAME" \
@@ -873,10 +885,7 @@ ensure_hub_fabric_attachment() {
 set -eu
 mac="$1"
 address="$2"
-gateway="$3"
-routes="$4"
-hub_primary_cidr="$5"
-admin_cidr="$6"
+routes="$3"
 dev=""
 for attempt in 1 2 3 4 5; do
   dev="$(ip -o link show | awk -v mac="$mac" "tolower(\$0) ~ (\"link/ether \" tolower(mac) \" \") {sub(/:$/, \"\", \$2); print \$2; exit}")"
@@ -896,57 +905,18 @@ if ! nmcli -t -f NAME connection show | grep -Fxq "$con"; then
   fi
   nmcli connection add type ethernet ifname "$dev" con-name "$con" \
     ipv4.method manual ipv4.addresses "${address}/24" \
-    ipv4.gateway "$gateway" ipv4.never-default no ipv6.method disabled \
+    ipv4.never-default yes ipv6.method disabled \
     ipv4.routes "$routes" >/dev/null
 else
   nmcli connection modify "$con" connection.interface-name "$dev" \
     ipv4.method manual ipv4.addresses "${address}/24" \
-    ipv4.gateway "$gateway" ipv4.never-default no ipv6.method disabled \
+    ipv4.gateway "" ipv4.never-default yes ipv6.method disabled \
     ipv4.routes "$routes" >/dev/null
 fi
 nmcli connection up "$con" >/dev/null
 ip -o -4 addr show dev "$dev" | grep -Fqw "${address}/24"
-sysctl -w net.ipv4.ip_forward=1 >/dev/null
-[ "$(sysctl -n net.ipv4.ip_forward)" = 1 ] || {
-  echo "hub IPv4 forwarding could not be enabled for the fabric path" >&2
-  exit 1
-}
-# Replace the old blanket fabric/br-ex drops with scoped isolation. The
-# hub default route must use only this fabric connection.
-for direction in "-i ${dev} -o br-ex" "-i br-ex -o ${dev}"; do
-  # shellcheck disable=SC2086
-  iptables -D FORWARD ${direction} -j DROP >/dev/null 2>&1 || true
-done
-for cidr in "$hub_primary_cidr" "$admin_cidr"; do
-  for direction in \
-    "-i ${dev} -o br-ex -d ${cidr}" \
-    "-i br-ex -o ${dev} -s ${cidr}"; do
-    # shellcheck disable=SC2086
-    iptables -C FORWARD ${direction} -j DROP >/dev/null 2>&1 || {
-      # shellcheck disable=SC2086
-      iptables -I FORWARD 1 ${direction} -j DROP
-    }
-  done
-  iptables -C INPUT -i "$dev" -d "$cidr" -j DROP >/dev/null 2>&1 || \
-    iptables -I INPUT 1 -i "$dev" -d "$cidr" -j DROP
-done
-# Remove any remaining non-fabric default routes before requiring the sole
-# default via the fabric net-node.
-for old_dev in br-ex enp2s0; do
-  ip route show default dev "$old_dev" 2>/dev/null | while read -r route; do
-    [ -n "$route" ] || continue
-    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
-    if [ -n "$gw" ]; then
-      ip route del default via "$gw" dev "$old_dev" 2>/dev/null || true
-    else
-      ip route del default dev "$old_dev" 2>/dev/null || true
-    fi
-  done
-done
-defaults="$(ip route show default)"
-default_count="$(printf "%s\n" "$defaults" | grep -c . || true)"
-if [ "$default_count" != 1 ] || ! printf "%s\n" "$defaults" | grep -Fq "via ${gateway} dev ${dev}"; then
-  echo "hub default route is not exclusively via fabric ${gateway} dev ${dev}: ${defaults}" >&2
+if ip route show default dev "$dev" | grep -q .; then
+  echo "hub fabric interface ${dev} unexpectedly carries a default route" >&2
   exit 1
 fi
 for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
@@ -955,18 +925,12 @@ for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
     exit 1
   }
 done
-for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
-  ip route get "$target" | grep -q "via ${gateway}" || {
-    echo "hub route to ${target} does not use fabric gateway ${gateway}" >&2
-    exit 1
-  }
-done
 printf "%s\n" "$dev"
-' sh "$FABRIC_HUB_MAC" "$FABRIC_HUB_ADDRESS" "$FABRIC_NETNODE_ADDRESS" "$routes" "$HUB_PRIMARY_CIDR" "$MGMT_CIDR")" \
+' sh "$FABRIC_HUB_MAC" "$FABRIC_HUB_ADDRESS" "$routes")" \
         || die "Could not configure the hub fabric-facing network path"
     [[ "$FABRIC_HUB_INTERFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
         || die "Could not determine the hub fabric interface name: ${FABRIC_HUB_INTERFACE:-empty}"
-    info "Hub fabric path ready on ${FABRIC_HUB_INTERFACE} (${FABRIC_HUB_ADDRESS}/24 via ${FABRIC_NETNODE_ADDRESS}); sole default route uses the fabric net-node."
+    info "Hub MetalLB fabric interface ready on ${FABRIC_HUB_INTERFACE} (${FABRIC_HUB_ADDRESS}/24, no default route)."
 }
 
 ensure_lab_metallb_fabric_endpoint() {
@@ -1041,10 +1005,15 @@ admin_cidr="$1"
 hub_primary_cidr="$2"
 ssh_port="$3"
 for iface in eth1 eth2 "osacvn+"; do
-  for cidr in "$admin_cidr" "$hub_primary_cidr"; do
-    iptables -C INPUT -i "$iface" -d "$cidr" -j DROP >/dev/null 2>&1 || \
-      iptables -I INPUT 1 -i "$iface" -d "$cidr" -j DROP
-  done
+  iptables -C INPUT -i "$iface" -d "$admin_cidr" -j DROP >/dev/null 2>&1 || \
+    iptables -I INPUT 1 -i "$iface" -d "$admin_cidr" -j DROP
+done
+for iface in eth2 "osacvn+"; do
+  iptables -C INPUT -i "$iface" -d "$hub_primary_cidr" -j DROP >/dev/null 2>&1 || \
+    iptables -I INPUT 1 -i "$iface" -d "$hub_primary_cidr" -j DROP
+done
+while iptables -C INPUT -d "$hub_primary_cidr" -i eth1 -j DROP >/dev/null 2>&1; do
+  iptables -D INPUT -d "$hub_primary_cidr" -i eth1 -j DROP
 done
 iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1 || \
   iptables -I FORWARD 1 -i eth0 ! -o eth0 -j DROP
@@ -1129,6 +1098,7 @@ ip route replace "$fabric_subnet" via "$node_address" dev eth1
             || sudo iptables -t nat -A POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE \
             || die "Could not install the outer lab-edge NAT for ${route_spec}"
     done
+    docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     router_pid="$(docker inspect -f '{{.State.Pid}}' "$CONTAINERLAB_UPSTREAM_ROUTER")" \
         || die "Could not resolve the upstream-router network namespace"
     [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] \
@@ -1224,8 +1194,10 @@ ensure_fabric_isolation() {
     ensure_host_fabric_bridge
     ensure_upstream_router_edge_and_isolation
     ensure_netnode_fabric_default_vlan
+    ensure_netnode_hub_gateway
     ensure_netnode_isolation
     ensure_admin_hub_attachment
+    ensure_hub_primary_on_fabric
     ensure_hub_fabric_attachment
     ensure_lab_metallb_fabric_endpoint
     ensure_fabric_provisioning_dns
@@ -1268,6 +1240,91 @@ getent ahostsv4 quay.io >/dev/null || getent hosts quay.io >/dev/null || {
 }
 ' sh "$FABRIC_DNS_SERVER" \
         || die "Could not configure hub DNS to use the fabric upstream"
+}
+
+ensure_hub_primary_on_fabric() {
+    local primary_if primary_master old_bridge
+    old_bridge="$(virsh net-info "$MGMT_LIBVIRT_NET" 2>/dev/null | awk '/^Bridge:/{print $2}')"
+    primary_if="$(virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
+        | awk -v net="$MGMT_LIBVIRT_NET" '$2 == "network" && $3 == net { print $1; exit }')"
+    if [[ -n "$primary_if" ]]; then
+        primary_master="$(ip -o link show dev "$primary_if" 2>/dev/null | sed -n 's/.* master \([^ ]*\).*/\1/p')"
+        if [[ "$primary_master" != "$FABRIC_BRIDGE" ]]; then
+            info "Moving hub primary OVN uplink ${primary_if} onto the fabric bridge ${FABRIC_BRIDGE}..."
+            sudo ip link set dev "$primary_if" nomaster 2>/dev/null || true
+            sudo ip link set dev "$primary_if" master "$FABRIC_BRIDGE" \
+                || die "Could not move hub primary interface ${primary_if} onto ${FABRIC_BRIDGE}"
+            sudo ip link set dev "$primary_if" up
+        fi
+    fi
+    if [[ -n "$old_bridge" ]]; then
+        sudo ip addr del "${HUB_PRIMARY_GW}/24" dev "$old_bridge" 2>/dev/null || true
+    fi
+    virsh net-destroy "$MGMT_LIBVIRT_NET" >/dev/null 2>&1 || true
+    virsh net-destroy "$SECONDARY_LIBVIRT_NET" >/dev/null 2>&1 || true
+    hub_node_exec sh -c '
+set -eu
+address="$1"
+gateway="$2"
+ip addr replace "${address}/24" dev br-ex
+ip route replace default via "$gateway" dev br-ex metric 50
+for old_dev in enp2s0 enp6s0; do
+  ip route show default dev "$old_dev" 2>/dev/null | while read -r route; do
+    [ -n "$route" ] || continue
+    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
+    if [ -n "$gw" ]; then ip route del default via "$gw" dev "$old_dev" 2>/dev/null || true; else ip route del default dev "$old_dev" 2>/dev/null || true; fi
+  done
+done
+con="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="br-ex" "\$2 == d { print \$1; exit }")"
+if [ -n "$con" ]; then
+  nmcli connection modify "$con" ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.gateway "$gateway" ipv4.never-default no ipv4.ignore-auto-dns yes \
+    ipv4.ignore-auto-routes no ipv4.dns "$address" >/dev/null
+fi
+defaults="$(ip route show default)"
+count="$(printf "%s\n" "$defaults" | grep -c . || true)"
+if [ "$count" != 1 ] || ! printf "%s\n" "$defaults" | grep -Fq "via ${gateway} dev br-ex"; then
+  echo "hub default route is not exclusively via fabric gateway ${gateway} on br-ex: ${defaults}" >&2
+  exit 1
+fi
+' sh "$HUB_PRIMARY_ADDRESS" "$HUB_FABRIC_GATEWAY" \
+        || die "Could not configure the hub primary network on the fabric"
+}
+
+ensure_netnode_hub_gateway() {
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+set -eu
+gateway="$1"
+hub_cidr="$2"
+hub_addr="$3"
+admin_cidr="$4"
+admin_netnode="$5"
+switch1="$6"
+switch2="$7"
+ssh_port="$8"
+ip link set eth1 up
+ip addr add "${gateway}/24" dev eth1 2>/dev/null || true
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+# Translate hub-primary egress on the net-node; admin-path translation is
+# handled by the interface-specific rule below.
+if ! iptables -t nat -C POSTROUTING -s "$hub_cidr" ! -d "$hub_cidr" -j MASQUERADE >/dev/null 2>&1; then
+  iptables -t nat -I POSTROUTING 1 -s "$hub_cidr" ! -d "$hub_cidr" -j MASQUERADE
+fi
+iptables -N OSAC-ADMIN-ROUTE >/dev/null 2>&1 || true
+iptables -F OSAC-ADMIN-ROUTE
+iptables -A OSAC-ADMIN-ROUTE -i eth0 -o eth1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A OSAC-ADMIN-ROUTE -i eth1 -o eth0 -s "${hub_addr}/32" -d "${switch1}/32" -p tcp --dport 22 -j ACCEPT
+iptables -A OSAC-ADMIN-ROUTE -i eth1 -o eth0 -s "${hub_addr}/32" -d "${switch2}/32" -p tcp --dport 22 -j ACCEPT
+iptables -A OSAC-ADMIN-ROUTE -j RETURN
+iptables -C FORWARD -j OSAC-ADMIN-ROUTE >/dev/null 2>&1 || iptables -I FORWARD 1 -j OSAC-ADMIN-ROUTE
+# Allow the hub OSAC address to reach the net-node admin SSH listener via the fabric gateway.
+iptables -C INPUT -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT >/dev/null 2>&1 || \
+  iptables -I INPUT 1 -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT
+while iptables -C INPUT -d "$hub_cidr" -i eth1 -j DROP >/dev/null 2>&1; do
+  iptables -D INPUT -d "$hub_cidr" -i eth1 -j DROP
+done
+' sh "$HUB_FABRIC_GATEWAY" "$HUB_PRIMARY_CIDR" "$HUB_PRIMARY_ADDRESS" "$MGMT_CIDR" "$ADMIN_NETNODE_ADDRESS" "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS" "$ADMIN_NETNODE_SSH_PORT" \
+        || die "Could not configure the net-node fabric gateway and admin forwarding path"
 }
 
 ensure_aap_ssh_key() {
@@ -7734,8 +7791,8 @@ assert_fabric_isolation() {
     hub_default="$(hub_node_exec sh -c 'ip route show default')" \
         || die "Could not read hub default routes"
     hub_default_count="$(printf '%s\n' "$hub_default" | grep -c . || true)"
-    [[ "$hub_default_count" == 1 && "$hub_default" == *"via ${FABRIC_NETNODE_ADDRESS} dev ${FABRIC_HUB_INTERFACE}"* ]] \
-        || die "Hub default route is not solely via fabric ${FABRIC_NETNODE_ADDRESS} dev ${FABRIC_HUB_INTERFACE}: ${hub_default}"
+    [[ "$hub_default_count" == 1 && "$hub_default" == *"via ${HUB_FABRIC_GATEWAY} dev br-ex"* ]] \
+        || die "Hub default route is not solely via fabric gateway ${HUB_FABRIC_GATEWAY} dev br-ex: ${hub_default}"
     [[ -n "$ADMIN_HUB_INTERFACE" ]] \
         || die "Hub administration interface was not resolved"
     hub_admin_ip="$(hub_node_exec sh -c '
