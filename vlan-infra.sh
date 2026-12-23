@@ -102,6 +102,7 @@ ADMIN_SWITCH_ONE_ADDRESS="${ADMIN_SWITCH_ONE_ADDRESS:-${ADMIN_PREFIX}.11}"
 ADMIN_SWITCH_TWO_ADDRESS="${ADMIN_SWITCH_TWO_ADDRESS:-${ADMIN_PREFIX}.12}"
 ADMIN_NETNODE_ADDRESS="${ADMIN_NETNODE_ADDRESS:-${ADMIN_PREFIX}.30}"
 ADMIN_NETNODE_SSH_PORT="${ADMIN_NETNODE_SSH_PORT:-2222}"
+SECONDARY_LIBVIRT_NET="${SECONDARY_LIBVIRT_NET:-test-infra-secondary-network-${MGMT_CLONE_NAME}}"
 
 # Dedicated fabric-facing path. The management network remains br-agentles;
 # the fabric default VLAN is attached to the hub through this L2-only host
@@ -654,6 +655,26 @@ ensure_admin_hub_attachment() {
         die "Hub admin interface ${ADMIN_HUB_MAC} is already attached to ${attached_bridge}; expected ${ADMIN_BRIDGE}"
     fi
     if [[ -z "$attached_bridge" ]]; then
+        local secondary_mac
+        secondary_mac="$(virsh domiflist "$MGMT_VM_NAME" \
+            | awk -v net="$SECONDARY_LIBVIRT_NET" '$2 == "network" && $3 == net { print $5; exit }')"
+        if [[ -n "$secondary_mac" ]]; then
+            info "Detaching the unused secondary NAT NIC ${secondary_mac} from the hub before attaching administration..."
+            virsh detach-interface "$MGMT_VM_NAME" network --mac "$secondary_mac" \
+                --config --live >/dev/null \
+                || die "Could not detach the unused secondary NIC ${secondary_mac} from ${MGMT_VM_NAME}"
+            local detach_attempt
+            for detach_attempt in 1 2 3 4 5 6 7 8 9 10; do
+                virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
+                    | awk -v mac="$secondary_mac" '$5 == mac { found = 1 } END { exit !found }' \
+                    || break
+                sleep 1
+            done
+            if virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
+                | awk -v mac="$secondary_mac" '$5 == mac { found = 1 } END { exit !found }'; then
+                die "The unused secondary NIC ${secondary_mac} did not detach from ${MGMT_VM_NAME}"
+            fi
+        fi
         if virsh domiflist "$MGMT_VM_NAME" \
             | awk -v bridge="$ADMIN_BRIDGE" '$3 == bridge { found = 1 } END { exit !found }'; then
             die "Hub already has an unowned interface on ${ADMIN_BRIDGE}"
@@ -694,7 +715,7 @@ fi
 # The hub primary and secondary libvirt interfaces may keep their connected
 # address, but must never provide a default route or accept DHCP defaults.
 for primary_dev in br-ex enp2s0; do
-  con_name="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$primary_dev" "$2 == d { print $1; exit }")"
+  con_name="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$primary_dev" "\$2 == d { print \$1; exit }")"
   if [ -n "$con_name" ]; then
     nmcli connection modify "$con_name" ipv4.never-default yes ipv4.ignore-auto-routes yes >/dev/null
   fi
