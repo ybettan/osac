@@ -646,8 +646,6 @@ PY
         master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
         [[ -z "$master" || "$master" == "$FABRIC_BRIDGE" ]] \
             || die "Host link ${FABRIC_HUB_HOST_LINK} already belongs to bridge ${master}"
-    else
-        die "Fabric switch host link ${FABRIC_HUB_HOST_LINK} is missing; deploy the Containerlab topology first"
     fi
     virsh dominfo "$MGMT_VM_NAME" >/dev/null 2>&1 \
         || die "The SNO VM ${MGMT_VM_NAME} is missing"
@@ -718,23 +716,6 @@ if ip route show default dev "$dev" | grep -q .; then
   echo "hub default route unexpectedly uses admin interface ${dev}" >&2
   exit 1
 fi
-# The hub primary and secondary libvirt interfaces may keep their connected
-# address, but must never provide a default route or accept DHCP defaults.
-for primary_dev in br-ex enp2s0; do
-  con_name="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$primary_dev" "\$2 == d { print \$1; exit }")"
-  if [ -n "$con_name" ]; then
-    nmcli connection modify "$con_name" ipv4.never-default yes ipv4.ignore-auto-routes yes >/dev/null
-  fi
-  ip route show default dev "$primary_dev" 2>/dev/null | while read -r route; do
-    [ -n "$route" ] || continue
-    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
-    if [ -n "$gw" ]; then
-      ip route del default via "$gw" dev "$primary_dev" 2>/dev/null || true
-    else
-      ip route del default dev "$primary_dev" 2>/dev/null || true
-    fi
-  done
-done
 printf "%s\n" "$dev"
 ' sh "$ADMIN_HUB_MAC" "$ADMIN_HUB_ADDRESS")" \
         || die "Could not configure the hub administration network interface"
@@ -836,6 +817,8 @@ ensure_host_fabric_bridge() {
         || die "Could not assign the host fabric operator address ${HUB_HOST_ADDRESS}/24"
     sudo ip link set dev "$FABRIC_BRIDGE" mtu 1500
     sudo ip link set dev "$FABRIC_BRIDGE" up
+    ip link show "$FABRIC_HUB_HOST_LINK" >/dev/null 2>&1 \
+        || die "Fabric switch host link ${FABRIC_HUB_HOST_LINK} is missing; deploy the Containerlab topology first"
     master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
     if [[ -z "$master" ]]; then
         sudo ip link set "$FABRIC_HUB_HOST_LINK" master "$FABRIC_BRIDGE" \
@@ -1194,9 +1177,10 @@ ensure_fabric_isolation() {
     ensure_host_fabric_bridge
     ensure_upstream_router_edge_and_isolation
     ensure_netnode_fabric_default_vlan
-    ensure_netnode_hub_gateway
     ensure_netnode_isolation
+    ensure_netnode_hub_gateway
     ensure_admin_hub_attachment
+    ensure_hub_host_api_entry
     ensure_hub_primary_on_fabric
     ensure_hub_fabric_attachment
     ensure_lab_metallb_fabric_endpoint
@@ -1242,45 +1226,173 @@ getent ahostsv4 quay.io >/dev/null || getent hosts quay.io >/dev/null || {
         || die "Could not configure hub DNS to use the fabric upstream"
 }
 
+ensure_hub_host_api_entry() {
+    local cluster_domain api_host api_int_host
+    cluster_domain="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' 2>/dev/null)" \
+        || die "Could not read the hub cluster domain for the host API entry"
+    [[ "$cluster_domain" =~ ^[A-Za-z0-9.-]+$ ]] \
+        || die "The hub cluster domain is invalid: ${cluster_domain:-empty}"
+    api_host="api.${cluster_domain}"
+    api_int_host="api-int.${cluster_domain}"
+    sudo sed -i '/# OSAC-9167 lab hub$/d' /etc/hosts \
+        || die "Could not refresh the lab hub API host entry"
+    printf '%s %s %s # OSAC-9167 lab hub\n' \
+        "$HUB_PRIMARY_ADDRESS" "$api_host" "$api_int_host" \
+        | sudo tee -a /etc/hosts >/dev/null \
+        || die "Could not add the lab hub API host entry"
+}
+
 ensure_hub_primary_on_fabric() {
-    local primary_if primary_master old_bridge
+    local primary_if primary_master primary_mac old_bridge xml_file
     old_bridge="$(virsh net-info "$MGMT_LIBVIRT_NET" 2>/dev/null | awk '/^Bridge:/{print $2}')"
+    primary_mac="$(virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
+        | awk -v net="$MGMT_LIBVIRT_NET" '$2 == "network" && $3 == net { print tolower($5); exit }')"
+    if [[ -z "$primary_mac" ]]; then
+        primary_mac="$(virsh net-dumpxml "$MGMT_LIBVIRT_NET" 2>/dev/null | python3 -c '
+import sys, xml.etree.ElementTree as ET
+root = ET.fromstring(sys.stdin.read())
+name = sys.argv[1]
+hosts = [item for item in root.findall(".//host") if item.attrib.get("mac")]
+named = [item for item in hosts if item.attrib.get("name") == name]
+selected = named[0] if named else (hosts[0] if len(hosts) == 1 else None)
+if selected is not None:
+    print(selected.attrib["mac"].lower())
+' "$MGMT_VM_NAME")" || true
+    fi
+    [[ -n "$primary_mac" ]] \
+        || die "Could not resolve the hub primary NIC MAC from ${MGMT_LIBVIRT_NET}"
     primary_if="$(virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
-        | awk -v net="$MGMT_LIBVIRT_NET" '$2 == "network" && $3 == net { print $1; exit }')"
-    if [[ -n "$primary_if" ]]; then
-        primary_master="$(ip -o link show dev "$primary_if" 2>/dev/null | sed -n 's/.* master \([^ ]*\).*/\1/p')"
-        if [[ "$primary_master" != "$FABRIC_BRIDGE" ]]; then
-            info "Moving hub primary OVN uplink ${primary_if} onto the fabric bridge ${FABRIC_BRIDGE}..."
-            sudo ip link set dev "$primary_if" nomaster 2>/dev/null || true
-            sudo ip link set dev "$primary_if" master "$FABRIC_BRIDGE" \
-                || die "Could not move hub primary interface ${primary_if} onto ${FABRIC_BRIDGE}"
-            sudo ip link set dev "$primary_if" up
-        fi
+        | awk -v mac="$primary_mac" 'tolower($5) == mac { print $1; exit }')"
+    [[ -n "$primary_if" ]] \
+        || die "Could not resolve the hub primary interface for ${primary_mac}"
+    xml_file="$(mktemp "${TMPDIR:-/tmp}/osac-hub-domain.XXXXXX")"
+    if ! virsh dumpxml --inactive "$MGMT_VM_NAME" >"$xml_file"; then
+        rm -f "$xml_file"
+        die "Could not read the persistent hub domain XML"
+    fi
+    if ! python3 - "$xml_file" "$primary_mac" "$FABRIC_BRIDGE" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path, mac, bridge = sys.argv[1:]
+tree = ET.parse(path)
+root = tree.getroot()
+matched = False
+for interface in root.findall(".//interface"):
+    mac_node = interface.find("mac")
+    if mac_node is None or mac_node.attrib.get("address", "").lower() != mac:
+        continue
+    matched = True
+    interface.set("type", "bridge")
+    source = interface.find("source")
+    if source is None:
+        source = ET.Element("source")
+        mac_index = list(interface).index(mac_node)
+        interface.insert(mac_index + 1, source)
+    else:
+        source.attrib.clear()
+    source.set("bridge", bridge)
+if not matched:
+    raise SystemExit(f"no interface with MAC {mac} in persistent domain XML")
+tree.write(path, encoding="unicode")
+PY
+    then
+        rm -f "$xml_file"
+        die "Could not update the persistent hub primary interface to ${FABRIC_BRIDGE}"
+    fi
+    if ! virsh define "$xml_file" >/dev/null; then
+        rm -f "$xml_file"
+        die "Could not persist the hub primary interface on ${FABRIC_BRIDGE}"
+    fi
+    rm -f "$xml_file"
+
+    # Configure the hub static primary address while the old libvirt network
+    # still supplies host access to the API. The fabric net-node already owns
+    # the fabric default gateway before the tap is moved off the old bridge.
+    hub_node_exec sh -c '
+set -eu
+address="$1"
+gateway="$2"
+con="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="br-ex" "$2 == d { print $1; exit }")"
+if [ -n "$con" ]; then
+  nmcli connection modify "$con" ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.gateway "$gateway" ipv4.never-default no ipv4.ignore-auto-dns yes \
+    ipv4.ignore-auto-routes no ipv4.dns "$address" >/dev/null
+fi
+cat >/etc/NetworkManager/system-connections/osac-fabric-primary.nmconnection <<EOF
+[connection]
+id=osac-fabric-primary
+uuid=6f0f2a26-6c3f-4e43-9b6a-000000000162
+type=ethernet
+interface-name=enp1s0
+autoconnect=true
+autoconnect-priority=100
+autoconnect-retries=0
+
+[ethernet]
+mtu=1500
+
+[ipv4]
+method=manual
+address1=${address}/24
+gateway=${gateway}
+may-fail=false
+
+[ipv6]
+addr-gen-mode=default
+method=disabled
+EOF
+chmod 0600 /etc/NetworkManager/system-connections/osac-fabric-primary.nmconnection
+ip addr replace "${address}/24" dev br-ex
+ip route show default dev br-ex 2>/dev/null | while read -r route; do
+  [ -n "$route" ] || continue
+  ip route del $route 2>/dev/null || true
+done
+ip route replace default via "$gateway" dev br-ex metric 50
+for old_dev in enp2s0 enp6s0; do
+  ip route show default dev "$old_dev" 2>/dev/null | while read -r route; do
+    [ -n "$route" ] || continue
+    ip route del $route 2>/dev/null || true
+  done
+done
+ip -o -4 addr show dev br-ex | grep -Fqw "${address}/24"
+' sh "$HUB_PRIMARY_ADDRESS" "$HUB_FABRIC_GATEWAY" \
+        || die "Could not configure the hub primary network on the fabric"
+
+    info "Moving hub primary OVN uplink ${primary_if} onto the fabric bridge ${FABRIC_BRIDGE}..."
+    primary_master="$(ip -o link show dev "$primary_if" 2>/dev/null | sed -n 's/.* master \([^ ]*\).*/\1/p')"
+    if [[ "$primary_master" != "$FABRIC_BRIDGE" ]]; then
+        sudo ip link set dev "$primary_if" nomaster 2>/dev/null || true
+        sudo ip link set dev "$primary_if" master "$FABRIC_BRIDGE" \
+            || die "Could not move hub primary interface ${primary_if} onto ${FABRIC_BRIDGE}"
+        sudo ip link set dev "$primary_if" up
     fi
     if [[ -n "$old_bridge" ]]; then
         sudo ip addr del "${HUB_PRIMARY_GW}/24" dev "$old_bridge" 2>/dev/null || true
     fi
     virsh net-destroy "$MGMT_LIBVIRT_NET" >/dev/null 2>&1 || true
     virsh net-destroy "$SECONDARY_LIBVIRT_NET" >/dev/null 2>&1 || true
+    local reachable=false attempt
+    for ((attempt = 1; attempt <= 15; attempt++)); do
+        if ping -c1 -W1 "$HUB_PRIMARY_ADDRESS" >/dev/null 2>&1; then
+            reachable=true
+            break
+        fi
+        sleep 1
+    done
+    [[ "$reachable" == true ]] \
+        || die "The hub primary address ${HUB_PRIMARY_ADDRESS} is unreachable on ${FABRIC_BRIDGE}"
     hub_node_exec sh -c '
 set -eu
 address="$1"
 gateway="$2"
-ip addr replace "${address}/24" dev br-ex
-ip route replace default via "$gateway" dev br-ex metric 50
+ip -o -4 addr show dev br-ex | grep -Fqw "${address}/24"
 for old_dev in enp2s0 enp6s0; do
-  ip route show default dev "$old_dev" 2>/dev/null | while read -r route; do
-    [ -n "$route" ] || continue
-    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
-    if [ -n "$gw" ]; then ip route del default via "$gw" dev "$old_dev" 2>/dev/null || true; else ip route del default dev "$old_dev" 2>/dev/null || true; fi
-  done
+  if ip route show default dev "$old_dev" | grep -q .; then
+    echo "hub default route unexpectedly uses ${old_dev}" >&2
+    exit 1
+  fi
 done
-con="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="br-ex" "\$2 == d { print \$1; exit }")"
-if [ -n "$con" ]; then
-  nmcli connection modify "$con" ipv4.method manual ipv4.addresses "${address}/24" \
-    ipv4.gateway "$gateway" ipv4.never-default no ipv4.ignore-auto-dns yes \
-    ipv4.ignore-auto-routes no ipv4.dns "$address" >/dev/null
-fi
 defaults="$(ip route show default)"
 count="$(printf "%s\n" "$defaults" | grep -c . || true)"
 if [ "$count" != 1 ] || ! printf "%s\n" "$defaults" | grep -Fq "via ${gateway} dev br-ex"; then
@@ -1288,9 +1400,8 @@ if [ "$count" != 1 ] || ! printf "%s\n" "$defaults" | grep -Fq "via ${gateway} d
   exit 1
 fi
 ' sh "$HUB_PRIMARY_ADDRESS" "$HUB_FABRIC_GATEWAY" \
-        || die "Could not configure the hub primary network on the fabric"
+        || die "Could not verify the hub primary network on the fabric"
 }
-
 ensure_netnode_hub_gateway() {
     docker exec "$CONTAINERLAB_NET_NODE" sh -c '
 set -eu
@@ -1316,10 +1427,15 @@ iptables -A OSAC-ADMIN-ROUTE -i eth0 -o eth1 -m conntrack --ctstate RELATED,ESTA
 iptables -A OSAC-ADMIN-ROUTE -i eth1 -o eth0 -s "${hub_addr}/32" -d "${switch1}/32" -p tcp --dport 22 -j ACCEPT
 iptables -A OSAC-ADMIN-ROUTE -i eth1 -o eth0 -s "${hub_addr}/32" -d "${switch2}/32" -p tcp --dport 22 -j ACCEPT
 iptables -A OSAC-ADMIN-ROUTE -j RETURN
-iptables -C FORWARD -j OSAC-ADMIN-ROUTE >/dev/null 2>&1 || iptables -I FORWARD 1 -j OSAC-ADMIN-ROUTE
+while iptables -C FORWARD -j OSAC-ADMIN-ROUTE >/dev/null 2>&1; do
+  iptables -D FORWARD -j OSAC-ADMIN-ROUTE
+done
+iptables -I FORWARD 1 -j OSAC-ADMIN-ROUTE
 # Allow the hub OSAC address to reach the net-node admin SSH listener via the fabric gateway.
-iptables -C INPUT -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT >/dev/null 2>&1 || \
-  iptables -I INPUT 1 -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT
+while iptables -C INPUT -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT >/dev/null 2>&1; do
+  iptables -D INPUT -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT
+done
+iptables -I INPUT 1 -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp --dport "$ssh_port" -j ACCEPT
 while iptables -C INPUT -d "$hub_cidr" -i eth1 -j DROP >/dev/null 2>&1; do
   iptables -D INPUT -d "$hub_cidr" -i eth1 -j DROP
 done
@@ -7741,13 +7857,15 @@ PY
 
 assert_fabric_isolation() {
     local switch_json owner master attached_bridge hub_default hub_default_count
-    local hub_admin_ip router_admin_ip
+    local hub_admin_ip router_admin_ip host_bridge_addresses
     resolve_fabric_network
     owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
     [[ "$owner" == "$FABRIC_BRIDGE_OWNER_ALIAS" ]] \
         || die "Host fabric bridge ${FABRIC_BRIDGE} is not owned by the lab"
-    [[ -z "$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null || true)" ]] \
-        || die "Host fabric bridge ${FABRIC_BRIDGE} must remain L2-only"
+    host_bridge_addresses="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null \
+        | awk '{print $4}')"
+    [[ "$host_bridge_addresses" == "${HUB_HOST_ADDRESS}/24" ]] \
+        || die "Host fabric bridge ${FABRIC_BRIDGE} must carry only the operator address ${HUB_HOST_ADDRESS}/24: ${host_bridge_addresses:-none}"
     master="$(ip -o link show "$FABRIC_HUB_HOST_LINK" | sed -n 's/.* master \([^ ]*\).*/\1/p')"
     [[ "$master" == "$FABRIC_BRIDGE" ]] \
         || die "Host link ${FABRIC_HUB_HOST_LINK} is not attached to ${FABRIC_BRIDGE}"
