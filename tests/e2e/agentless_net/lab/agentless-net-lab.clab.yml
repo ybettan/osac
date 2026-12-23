@@ -1,7 +1,7 @@
 name: agentless-net-lab
 
 mgmt:
-  network: agentless-lab-mgmt
+  network: ${ADMIN_NETWORK}
   bridge: ${MGMT_BRIDGE}
   ipv4-subnet: ${MGMT_CIDR}
   ipv4-gw: ${MGMT_GW}

@@ -86,6 +86,23 @@ CAAS_WORKER_INSTANCE_TYPE="${CAAS_WORKER_INSTANCE_TYPE:-ci-worker-bm}"
 # settings and credentials that must not live in Git.
 VLAN_E2E_EXTRA_VALUES_FILE="${VLAN_E2E_EXTRA_VALUES_FILE:-}"
 
+# Dedicated non-routed administration network for AAP/provider SSH to the
+# switches and network node. It is intentionally independent of the hub's
+# primary cluster network and of the data-plane fabric.
+ADMIN_NETWORK="${ADMIN_NETWORK:-agentless-lab-admin}"
+ADMIN_BRIDGE="${ADMIN_BRIDGE:-br-osac-admin}"
+ADMIN_LIBVIRT_NET="${ADMIN_LIBVIRT_NET:-test-infra-admin-${MGMT_CLONE_NAME}}"
+ADMIN_SUBNET="${ADMIN_SUBNET:-192.168.188.0/24}"
+ADMIN_GATEWAY="${ADMIN_GATEWAY:-192.168.188.1}"
+ADMIN_PREFIX="${ADMIN_PREFIX:-192.168.188}"
+ADMIN_HUB_ADDRESS="${ADMIN_HUB_ADDRESS:-192.168.188.10}"
+ADMIN_HUB_MAC="${ADMIN_HUB_MAC:-52:54:00:ad:00:10}"
+ADMIN_HUB_INTERFACE=""
+ADMIN_SWITCH_ONE_ADDRESS="${ADMIN_SWITCH_ONE_ADDRESS:-${ADMIN_PREFIX}.11}"
+ADMIN_SWITCH_TWO_ADDRESS="${ADMIN_SWITCH_TWO_ADDRESS:-${ADMIN_PREFIX}.12}"
+ADMIN_NETNODE_ADDRESS="${ADMIN_NETNODE_ADDRESS:-${ADMIN_PREFIX}.30}"
+ADMIN_NETNODE_SSH_PORT="${ADMIN_NETNODE_SSH_PORT:-2222}"
+
 # Dedicated fabric-facing path. The management network remains br-agentles;
 # the fabric default VLAN is attached to the hub through this L2-only host
 # bridge and leaf-1 swp4. These addresses deliberately stay outside the tenant
@@ -218,6 +235,11 @@ MGMT_PREFIX=""
 MGMT_CIDR=""
 MGMT_GW=""
 MGMT_DHCP_RANGES=""
+HUB_PRIMARY_BRIDGE=""
+HUB_PRIMARY_PREFIX=""
+HUB_PRIMARY_CIDR=""
+HUB_PRIMARY_GW=""
+HUB_PRIMARY_DHCP_RANGES=""
 AAP_NETWORKING_SECRET="network-fulfillment-ig"
 AAP_EXECUTION_ENVIRONMENT_NAME="${AAP_EXECUTION_ENVIRONMENT_NAME:-osac-ee}"
 AAP_JOB_TIMEOUT="${AAP_JOB_TIMEOUT:-1800}"
@@ -492,9 +514,51 @@ assert_legacy_provider_state_unchanged() {
     fi
 }
 
+ensure_admin_network_defined() {
+    local xml network_active bridge admin_xml
+    if ! virsh net-info "$ADMIN_LIBVIRT_NET" >/dev/null 2>&1; then
+        xml="$(mktemp "${TMPDIR:-/tmp}/osac-admin-network.XXXXXX")"
+        cat >"$xml" <<EOF
+<network>
+  <name>${ADMIN_LIBVIRT_NET}</name>
+  <forward mode='isolated'/>
+  <bridge name='${ADMIN_BRIDGE}' stp='on' delay='0'/>
+  <ip family='ipv4' address='${ADMIN_GATEWAY}' prefix='${ADMIN_SUBNET#*/}'/>
+  <dns enable='no'/>
+</network>
+EOF
+        if ! virsh net-define "$xml" >/dev/null; then
+            rm -f "$xml"
+            die "Could not define the isolated administration network ${ADMIN_LIBVIRT_NET}"
+        fi
+        rm -f "$xml"
+    fi
+    network_active="$(virsh net-info "$ADMIN_LIBVIRT_NET" | awk '/^Active:/{print $2}')" \
+        || die "Could not inspect the administration network ${ADMIN_LIBVIRT_NET}"
+    if [[ "$network_active" != yes ]]; then
+        virsh net-start "$ADMIN_LIBVIRT_NET" >/dev/null \
+            || die "Could not start the isolated administration network ${ADMIN_LIBVIRT_NET}"
+    fi
+    bridge="$(virsh net-info "$ADMIN_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')" \
+        || die "Could not resolve the administration bridge"
+    [[ "$bridge" == "$ADMIN_BRIDGE" ]] \
+        || die "Administration network ${ADMIN_LIBVIRT_NET} uses bridge ${bridge}; expected ${ADMIN_BRIDGE}"
+    admin_xml="$(virsh net-dumpxml "$ADMIN_LIBVIRT_NET")" \
+        || die "Could not read the administration network ${ADMIN_LIBVIRT_NET}"
+    [[ "$admin_xml" == *"<ip family='ipv4' address='${ADMIN_GATEWAY}' prefix='${ADMIN_SUBNET#*/}'"* ]] \
+        || die "Administration network ${ADMIN_LIBVIRT_NET} does not have ${ADMIN_GATEWAY}/${ADMIN_SUBNET#*/}"
+    [[ "$admin_xml" != *"<dhcp"* ]] \
+        || die "Administration network ${ADMIN_LIBVIRT_NET} must not run DHCP"
+    [[ "$admin_xml" != *"<forward mode='nat'"* && "$admin_xml" != *"<forward mode='route'"* ]] \
+        || die "Administration network ${ADMIN_LIBVIRT_NET} must be isolated"
+}
+
 resolve_mgmt_network() {
     local network_xml network_info
-    MGMT_BRIDGE="$(virsh net-info "$MGMT_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')" \
+    ensure_admin_network_defined
+    # The original SNO libvirt network remains the hub's primary cluster
+    # network. It must keep its connected address but never supply a default.
+    HUB_PRIMARY_BRIDGE="$(virsh net-info "$MGMT_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')" \
         || die "Could not find the libvirt bridge for $MGMT_LIBVIRT_NET"
     network_xml="$(virsh net-dumpxml "$MGMT_LIBVIRT_NET")" \
         || die "Could not read the libvirt network for $MGMT_LIBVIRT_NET"
@@ -508,15 +572,23 @@ gateway = ipaddress.IPv4Address(node.attrib["address"])
 network_prefix = node.attrib.get("prefix", node.attrib.get("netmask", "24"))
 network = ipaddress.IPv4Network(str(gateway) + "/" + network_prefix, strict=False)
 if network.prefixlen != 24:
-    raise SystemExit("the Containerlab management network requires an IPv4 /24")
+    raise SystemExit("the SNO primary network requires an IPv4 /24")
 prefix = ".".join(str(gateway).split(".")[:3])
 dhcp = node.find("dhcp")
 ranges = [] if dhcp is None else [item.attrib["start"] + "-" + item.attrib["end"] for item in dhcp.findall("range")]
 print(gateway, network, prefix, ",".join(ranges))
-' <<<"$network_xml")" || die "Could not parse the SNO libvirt management network"
-    read -r MGMT_GW MGMT_CIDR MGMT_PREFIX MGMT_DHCP_RANGES <<<"$network_info"
-    [[ -n "$MGMT_BRIDGE" && -n "$MGMT_PREFIX" ]] \
-        || die "The SNO libvirt management bridge configuration is incomplete"
+' <<<"$network_xml")" || die "Could not parse the SNO libvirt primary network"
+    read -r HUB_PRIMARY_GW HUB_PRIMARY_CIDR HUB_PRIMARY_PREFIX HUB_PRIMARY_DHCP_RANGES <<<"$network_info"
+    [[ -n "$HUB_PRIMARY_BRIDGE" && -n "$HUB_PRIMARY_PREFIX" ]] \
+        || die "The SNO libvirt primary bridge configuration is incomplete"
+    # MGMT_* names the dedicated SSH-only administration network used by the
+    # Containerlab provider inventory and switches. The hub's primary network
+    # is tracked separately through HUB_PRIMARY_*.
+    MGMT_BRIDGE="$ADMIN_BRIDGE"
+    MGMT_PREFIX="$ADMIN_PREFIX"
+    MGMT_CIDR="$ADMIN_SUBNET"
+    MGMT_GW="$ADMIN_GATEWAY"
+    MGMT_DHCP_RANGES=""
 }
 
 resolve_fabric_network() {
@@ -524,20 +596,23 @@ resolve_fabric_network() {
     [[ -n "$MGMT_BRIDGE" && -n "$MGMT_CIDR" ]] \
         || die "resolve_mgmt_network must run before resolve_fabric_network"
     [[ "$FABRIC_BRIDGE" != "$MGMT_BRIDGE" ]] \
-        || die "The fabric bridge must be independent of the management bridge ${MGMT_BRIDGE}"
+        || die "The fabric bridge must be independent of the administration bridge ${MGMT_BRIDGE}"
+    [[ "$FABRIC_BRIDGE" != "$HUB_PRIMARY_BRIDGE" ]] \
+        || die "The fabric bridge must be independent of the hub primary bridge ${HUB_PRIMARY_BRIDGE}"
     [[ "$FABRIC_BRIDGE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
         || die "FABRIC_BRIDGE must be a Linux bridge name of at most 15 characters"
-    overlap="$(python3 - "$FABRIC_SUBNET" "$MGMT_CIDR" <<'PY'
+    overlap="$(python3 - "$FABRIC_SUBNET" "$MGMT_CIDR" "$HUB_PRIMARY_CIDR" <<'PY'
 import ipaddress
 import sys
 fabric = ipaddress.ip_network(sys.argv[1], strict=True)
-mgmt = ipaddress.ip_network(sys.argv[2], strict=False)
 if fabric.prefixlen != 24:
     raise SystemExit(1)
-if fabric.overlaps(mgmt):
-    raise SystemExit(1)
+for value in sys.argv[2:]:
+    other = ipaddress.ip_network(value, strict=False)
+    if fabric.overlaps(other):
+        raise SystemExit(1)
 PY
-)" || die "FABRIC_SUBNET ${FABRIC_SUBNET} must be a /24 outside the management subnet ${MGMT_CIDR}"
+)" || die "FABRIC_SUBNET ${FABRIC_SUBNET} must be a /24 outside the administration subnet ${MGMT_CIDR} and hub primary subnet ${HUB_PRIMARY_CIDR}"
     for address in "$FABRIC_NETNODE_ADDRESS" "$FABRIC_HUB_ADDRESS" "$FABRIC_DNS_SERVER"; do
         python3 - "$FABRIC_SUBNET" "$address" <<'PY' \
             || die "Fabric address ${address} is not a usable host address in ${FABRIC_SUBNET}"
@@ -570,6 +645,134 @@ PY
     fi
     virsh dominfo "$MGMT_VM_NAME" >/dev/null 2>&1 \
         || die "The SNO VM ${MGMT_VM_NAME} is missing"
+}
+
+ensure_admin_hub_attachment() {
+    local attached_bridge admin_dev
+    attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
+        | awk -v mac="$ADMIN_HUB_MAC" '$5 == mac { print $3; exit }')"
+    if [[ -n "$attached_bridge" && "$attached_bridge" != "$ADMIN_BRIDGE" ]]; then
+        die "Hub admin interface ${ADMIN_HUB_MAC} is already attached to ${attached_bridge}; expected ${ADMIN_BRIDGE}"
+    fi
+    if [[ -z "$attached_bridge" ]]; then
+        if virsh domiflist "$MGMT_VM_NAME" \
+            | awk -v bridge="$ADMIN_BRIDGE" '$3 == bridge { found = 1 } END { exit !found }'; then
+            die "Hub already has an unowned interface on ${ADMIN_BRIDGE}"
+        fi
+        info "Attaching the dedicated administration NIC ${ADMIN_HUB_MAC} to the hub on ${ADMIN_BRIDGE}..."
+        virsh attach-interface --domain "$MGMT_VM_NAME" --type bridge \
+            --source "$ADMIN_BRIDGE" --model virtio --mac "$ADMIN_HUB_MAC" \
+            --config --live >/dev/null \
+            || die "Could not attach the administration NIC to ${MGMT_VM_NAME}"
+    fi
+    ADMIN_HUB_INTERFACE="$(hub_node_exec sh -c '
+set -eu
+mac="$1"
+address="$2"
+dev=""
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  dev="$(ip -o link show | awk -v mac="$mac" "tolower(\$0) ~ (\"link/ether \" tolower(mac) \" \") {sub(/:$/, \"\", \$2); print \$2; exit}")"
+  [ -n "$dev" ] && break
+  sleep 1
+done
+[ -n "$dev" ] || { echo "hub admin NIC ${mac} was not found inside the hub" >&2; exit 1; }
+con="osac-admin-${dev}"
+if ! nmcli -t -f NAME connection show | grep -Fxq "$con"; then
+  nmcli connection add type ethernet ifname "$dev" con-name "$con" \
+    ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.never-default yes ipv6.method disabled >/dev/null
+else
+  nmcli connection modify "$con" connection.interface-name "$dev" \
+    ipv4.method manual ipv4.addresses "${address}/24" \
+    ipv4.never-default yes ipv6.method disabled >/dev/null
+fi
+nmcli connection up "$con" >/dev/null
+ip -o -4 addr show dev "$dev" | grep -Fqw "${address}/24"
+if ip route show default dev "$dev" | grep -q .; then
+  echo "hub default route unexpectedly uses admin interface ${dev}" >&2
+  exit 1
+fi
+# The hub primary and secondary libvirt interfaces may keep their connected
+# address, but must never provide a default route or accept DHCP defaults.
+for primary_dev in br-ex enp2s0; do
+  con_name="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$primary_dev" "$2 == d { print $1; exit }")"
+  if [ -n "$con_name" ]; then
+    nmcli connection modify "$con_name" ipv4.never-default yes ipv4.ignore-auto-routes yes >/dev/null
+  fi
+  ip route show default dev "$primary_dev" 2>/dev/null | while read -r route; do
+    [ -n "$route" ] || continue
+    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
+    if [ -n "$gw" ]; then
+      ip route del default via "$gw" dev "$primary_dev" 2>/dev/null || true
+    else
+      ip route del default dev "$primary_dev" 2>/dev/null || true
+    fi
+  done
+done
+printf "%s\n" "$dev"
+' sh "$ADMIN_HUB_MAC" "$ADMIN_HUB_ADDRESS")" \
+        || die "Could not configure the hub administration network interface"
+    [[ "$ADMIN_HUB_INTERFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
+        || die "Could not determine the hub administration interface name: ${ADMIN_HUB_INTERFACE:-empty}"
+    info "Hub administration path ready on ${ADMIN_HUB_INTERFACE} (${ADMIN_HUB_ADDRESS}/24, no default route)."
+}
+
+ensure_admin_host_isolation() {
+    local net addr
+    # Remove legacy/Docker/libvirt NAT for the administration and hub-primary
+    # segments. Neither segment may forward or masquerade traffic.
+    sudo iptables -t nat -D POSTROUTING -s "$MGMT_CIDR" ! -o "$MGMT_BRIDGE" -j MASQUERADE >/dev/null 2>&1 || true
+    sudo iptables -t nat -D POSTROUTING -s "$HUB_PRIMARY_CIDR" ! -o "$HUB_PRIMARY_BRIDGE" -j MASQUERADE >/dev/null 2>&1 || true
+    # The upstream router needs only its fabric-facing links; keep it off the
+    # administration network entirely.
+    if docker inspect "$CONTAINERLAB_UPSTREAM_ROUTER" >/dev/null 2>&1; then
+        for net in agentless-lab-mgmt "$ADMIN_NETWORK"; do
+            if docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}' \
+                "$CONTAINERLAB_UPSTREAM_ROUTER" 2>/dev/null | grep -Fxq "$net"; then
+                info "Detaching upstream router from administration network ${net}..."
+                docker network disconnect -f "$net" "$CONTAINERLAB_UPSTREAM_ROUTER" >/dev/null \
+                    || die "Could not detach upstream router from ${net}"
+            fi
+        done
+    fi
+    # Allow only SSH/established traffic between OSAC (hub admin address) and
+    # the switches/net-node on the administration bridge, and between the lab
+    # host admin address and those endpoints for lab bootstrap/cleanup.
+    sudo iptables -N OSAC-ADMIN-FWD >/dev/null 2>&1 || true
+    sudo iptables -F OSAC-ADMIN-FWD
+    sudo iptables -A OSAC-ADMIN-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for addr in "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS"; do
+        sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_HUB_ADDRESS/32" -d "$addr/32" -p tcp --dport 22 -j ACCEPT
+        sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_GATEWAY/32" -d "$addr/32" -p tcp --dport 22 -j ACCEPT
+    done
+    sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_HUB_ADDRESS/32" -d "$ADMIN_NETNODE_ADDRESS/32" -p tcp --dport "$ADMIN_NETNODE_SSH_PORT" -j ACCEPT
+    sudo iptables -A OSAC-ADMIN-FWD -s "$ADMIN_GATEWAY/32" -d "$ADMIN_NETNODE_ADDRESS/32" -p tcp --dport "$ADMIN_NETNODE_SSH_PORT" -j ACCEPT
+    sudo iptables -A OSAC-ADMIN-FWD -j DROP
+    sudo iptables -C FORWARD -i "$MGMT_BRIDGE" -o "$MGMT_BRIDGE" -j OSAC-ADMIN-FWD >/dev/null 2>&1 \
+        || sudo iptables -I FORWARD 1 -i "$MGMT_BRIDGE" -o "$MGMT_BRIDGE" -j OSAC-ADMIN-FWD
+    sudo iptables -N OSAC-ADMIN-IN >/dev/null 2>&1 || true
+    sudo iptables -F OSAC-ADMIN-IN
+    sudo iptables -A OSAC-ADMIN-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    sudo iptables -A OSAC-ADMIN-IN -j DROP
+    sudo iptables -C INPUT -i "$MGMT_BRIDGE" -j OSAC-ADMIN-IN >/dev/null 2>&1 \
+        || sudo iptables -I INPUT 1 -i "$MGMT_BRIDGE" -j OSAC-ADMIN-IN
+    sudo iptables -N OSAC-ADMIN-OUT >/dev/null 2>&1 || true
+    sudo iptables -F OSAC-ADMIN-OUT
+    sudo iptables -A OSAC-ADMIN-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for addr in "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS"; do
+        sudo iptables -A OSAC-ADMIN-OUT -d "$addr/32" -p tcp --dport 22 -j ACCEPT
+    done
+    sudo iptables -A OSAC-ADMIN-OUT -d "$ADMIN_NETNODE_ADDRESS/32" -p tcp --dport "$ADMIN_NETNODE_SSH_PORT" -j ACCEPT
+    sudo iptables -A OSAC-ADMIN-OUT -j DROP
+    sudo iptables -C OUTPUT -o "$MGMT_BRIDGE" -j OSAC-ADMIN-OUT >/dev/null 2>&1 \
+        || sudo iptables -I OUTPUT 1 -o "$MGMT_BRIDGE" -j OSAC-ADMIN-OUT
+    # No forwarding on the legacy hub-primary bridge either; its local
+    # hub<->host control connection is handled by INPUT/OUTPUT.
+    for direction in "-i $HUB_PRIMARY_BRIDGE" "-o $HUB_PRIMARY_BRIDGE"; do
+        # shellcheck disable=SC2086
+        sudo iptables -C FORWARD ${direction} -j DROP >/dev/null 2>&1 \
+            || sudo iptables -I FORWARD 1 ${direction} -j DROP
+    done
 }
 
 hub_node_exec() {
@@ -652,7 +855,8 @@ mac="$1"
 address="$2"
 gateway="$3"
 routes="$4"
-mgmt_cidr="$5"
+hub_primary_cidr="$5"
+admin_cidr="$6"
 dev=""
 for attempt in 1 2 3 4 5; do
   dev="$(ip -o link show | awk -v mac="$mac" "tolower(\$0) ~ (\"link/ether \" tolower(mac) \" \") {sub(/:$/, \"\", \$2); print \$2; exit}")"
@@ -672,18 +876,57 @@ if ! nmcli -t -f NAME connection show | grep -Fxq "$con"; then
   fi
   nmcli connection add type ethernet ifname "$dev" con-name "$con" \
     ipv4.method manual ipv4.addresses "${address}/24" \
-    ipv4.never-default yes ipv6.method disabled \
+    ipv4.gateway "$gateway" ipv4.never-default no ipv6.method disabled \
     ipv4.routes "$routes" >/dev/null
 else
   nmcli connection modify "$con" connection.interface-name "$dev" \
     ipv4.method manual ipv4.addresses "${address}/24" \
-    ipv4.never-default yes ipv6.method disabled \
+    ipv4.gateway "$gateway" ipv4.never-default no ipv6.method disabled \
     ipv4.routes "$routes" >/dev/null
 fi
 nmcli connection up "$con" >/dev/null
 ip -o -4 addr show dev "$dev" | grep -Fqw "${address}/24"
-if ip route show default | grep -q "dev ${dev}"; then
-  echo "hub default route unexpectedly uses fabric interface ${dev}" >&2
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+[ "$(sysctl -n net.ipv4.ip_forward)" = 1 ] || {
+  echo "hub IPv4 forwarding could not be enabled for the fabric path" >&2
+  exit 1
+}
+# Replace the old blanket fabric/br-ex drops with scoped isolation. The
+# hub default route must use only this fabric connection.
+for direction in "-i ${dev} -o br-ex" "-i br-ex -o ${dev}"; do
+  # shellcheck disable=SC2086
+  iptables -D FORWARD ${direction} -j DROP >/dev/null 2>&1 || true
+done
+for cidr in "$hub_primary_cidr" "$admin_cidr"; do
+  for direction in \
+    "-i ${dev} -o br-ex -d ${cidr}" \
+    "-i br-ex -o ${dev} -s ${cidr}"; do
+    # shellcheck disable=SC2086
+    iptables -C FORWARD ${direction} -j DROP >/dev/null 2>&1 || {
+      # shellcheck disable=SC2086
+      iptables -I FORWARD 1 ${direction} -j DROP
+    }
+  done
+  iptables -C INPUT -i "$dev" -d "$cidr" -j DROP >/dev/null 2>&1 || \
+    iptables -I INPUT 1 -i "$dev" -d "$cidr" -j DROP
+done
+# Remove any remaining non-fabric default routes before requiring the sole
+# default via the fabric net-node.
+for old_dev in br-ex enp2s0; do
+  ip route show default dev "$old_dev" 2>/dev/null | while read -r route; do
+    [ -n "$route" ] || continue
+    gw="$(printf "%s\n" "$route" | awk "{for (i = 1; i <= NF; i++) if (\$i == \"via\") { print \$(i + 1); exit }}")"
+    if [ -n "$gw" ]; then
+      ip route del default via "$gw" dev "$old_dev" 2>/dev/null || true
+    else
+      ip route del default dev "$old_dev" 2>/dev/null || true
+    fi
+  done
+done
+defaults="$(ip route show default)"
+default_count="$(printf "%s\n" "$defaults" | grep -c . || true)"
+if [ "$default_count" != 1 ] || ! printf "%s\n" "$defaults" | grep -Fq "via ${gateway} dev ${dev}"; then
+  echo "hub default route is not exclusively via fabric ${gateway} dev ${dev}: ${defaults}" >&2
   exit 1
 fi
 for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
@@ -698,21 +941,12 @@ for target in 10.200.0.2 198.18.0.3 192.0.2.2; do
     exit 1
   }
 done
-for direction in "-i ${dev} -o br-ex" "-i br-ex -o ${dev}"; do
-  # shellcheck disable=SC2086
-  iptables -C FORWARD ${direction} -j DROP >/dev/null 2>&1 || {
-    # shellcheck disable=SC2086
-    iptables -I FORWARD 1 ${direction} -j DROP
-  }
-done
-iptables -C INPUT -i "$dev" -d "$mgmt_cidr" -j DROP >/dev/null 2>&1 || \
-  iptables -I INPUT 1 -i "$dev" -d "$mgmt_cidr" -j DROP
 printf "%s\n" "$dev"
-' sh "$FABRIC_HUB_MAC" "$FABRIC_HUB_ADDRESS" "$FABRIC_NETNODE_ADDRESS" "$routes" "$MGMT_CIDR")" \
+' sh "$FABRIC_HUB_MAC" "$FABRIC_HUB_ADDRESS" "$FABRIC_NETNODE_ADDRESS" "$routes" "$HUB_PRIMARY_CIDR" "$MGMT_CIDR")" \
         || die "Could not configure the hub fabric-facing network path"
     [[ "$FABRIC_HUB_INTERFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
         || die "Could not determine the hub fabric interface name: ${FABRIC_HUB_INTERFACE:-empty}"
-    info "Hub fabric path ready on ${FABRIC_HUB_INTERFACE} (${FABRIC_HUB_ADDRESS}/24 via ${FABRIC_NETNODE_ADDRESS})."
+    info "Hub fabric path ready on ${FABRIC_HUB_INTERFACE} (${FABRIC_HUB_ADDRESS}/24 via ${FABRIC_NETNODE_ADDRESS}); sole default route uses the fabric net-node."
 }
 
 ensure_lab_metallb_fabric_endpoint() {
@@ -783,21 +1017,32 @@ ip route replace default via "$client_address" dev eth2
 ensure_netnode_isolation() {
     docker exec "$CONTAINERLAB_NET_NODE" sh -c '
 set -eu
-mgmt_cidr="$1"
+admin_cidr="$1"
+hub_primary_cidr="$2"
+ssh_port="$3"
 for iface in eth1 eth2 "osacvn+"; do
-  iptables -C INPUT -i "$iface" -d "$mgmt_cidr" -j DROP >/dev/null 2>&1 || \
-    iptables -I INPUT 1 -i "$iface" -d "$mgmt_cidr" -j DROP
+  for cidr in "$admin_cidr" "$hub_primary_cidr"; do
+    iptables -C INPUT -i "$iface" -d "$cidr" -j DROP >/dev/null 2>&1 || \
+      iptables -I INPUT 1 -i "$iface" -d "$cidr" -j DROP
+  done
 done
 iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1 || \
   iptables -I FORWARD 1 -i eth0 ! -o eth0 -j DROP
 iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1 || \
   iptables -I FORWARD 1 ! -i eth0 -o eth0 -j DROP
-' sh "$MGMT_CIDR" \
+iptables -N OSAC-ADMIN-IN >/dev/null 2>&1 || true
+iptables -F OSAC-ADMIN-IN
+iptables -A OSAC-ADMIN-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A OSAC-ADMIN-IN -p tcp --dport "$ssh_port" -j ACCEPT
+iptables -A OSAC-ADMIN-IN -j DROP
+iptables -C INPUT -i eth0 -j OSAC-ADMIN-IN >/dev/null 2>&1 || \
+  iptables -I INPUT 1 -i eth0 -j OSAC-ADMIN-IN
+' sh "$MGMT_CIDR" "$HUB_PRIMARY_CIDR" "$ADMIN_NETNODE_SSH_PORT" \
         || die "Could not install the net-node management/fabric isolation rules"
 }
 
 ensure_upstream_router_edge_and_isolation() {
-    local net_info router_pid edge_if edge_interface ipv4 route route_spec
+    local net_info router_pid edge_if edge_interface ipv4 route route_spec cidr
     if ! docker network inspect "$LAB_EDGE_NETWORK" >/dev/null 2>&1; then
         info "Creating the isolated lab-edge network ${LAB_EDGE_NETWORK}..."
         docker network create --driver bridge --subnet "$LAB_EDGE_SUBNET" \
@@ -827,11 +1072,13 @@ gateway="$2"
 peer_address="$3"
 node_address="$4"
 pool_cidr="$5"
+fabric_subnet="$6"
 ip link set "$edge_if" mtu 1500 2>/dev/null || true
 ip addr add "${peer_address}/30" dev eth1 2>/dev/null || true
 ip route replace default via "$gateway" dev "$edge_if"
 ip route replace "$pool_cidr" via "$node_address" dev eth1
-' sh "$edge_if" "$LAB_EDGE_GATEWAY" 192.0.2.2 192.0.2.1 198.18.0.0/24 \
+ip route replace "$fabric_subnet" via "$node_address" dev eth1
+' sh "$edge_if" "$LAB_EDGE_GATEWAY" 192.0.2.2 192.0.2.1 198.18.0.0/24 "$FABRIC_SUBNET" \
         || die "Could not configure the upstream-router fabric/edge routing"
     route="$(ip route show 192.0.2.0/30 2>/dev/null || true)"
     if [[ -n "$route" && "$route" != *"via ${LAB_EDGE_ROUTER_ADDRESS} dev ${LAB_EDGE_BRIDGE}"* ]]; then
@@ -849,7 +1096,15 @@ ip route replace "$pool_cidr" via "$node_address" dev eth1
         sudo ip route add 198.18.0.0/24 via "$LAB_EDGE_ROUTER_ADDRESS" dev "$LAB_EDGE_BRIDGE" \
             || die "Could not route the ExternalIP pool via the lab-edge router"
     fi
-    for route_spec in 192.0.2.0/30 198.18.0.0/24; do
+    route="$(ip route show "$FABRIC_SUBNET" 2>/dev/null || true)"
+    if [[ -n "$route" && "$route" != *"via ${LAB_EDGE_ROUTER_ADDRESS} dev ${LAB_EDGE_BRIDGE}"* ]]; then
+        die "Refusing to replace unexpected host route for ${FABRIC_SUBNET}: ${route}"
+    fi
+    if [[ -z "$route" ]]; then
+        sudo ip route add "$FABRIC_SUBNET" via "$LAB_EDGE_ROUTER_ADDRESS" dev "$LAB_EDGE_BRIDGE" \
+            || die "Could not route the fabric subnet via the lab-edge router"
+    fi
+    for route_spec in 192.0.2.0/30 198.18.0.0/24 "$FABRIC_SUBNET"; do
         sudo iptables -t nat -C POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE >/dev/null 2>&1 \
             || sudo iptables -t nat -A POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE \
             || die "Could not install the outer lab-edge NAT for ${route_spec}"
@@ -858,19 +1113,13 @@ ip route replace "$pool_cidr" via "$node_address" dev eth1
         || die "Could not resolve the upstream-router network namespace"
     [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] \
         || die "The upstream-router namespace PID is invalid"
-    if ! sudo nsenter -t "$router_pid" -n iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1; then
-        sudo nsenter -t "$router_pid" -n iptables -I FORWARD 1 -i eth0 ! -o eth0 -j DROP \
-            || die "Could not isolate upstream-router management forwarding"
-    fi
-    if ! sudo nsenter -t "$router_pid" -n iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1; then
-        sudo nsenter -t "$router_pid" -n iptables -I FORWARD 1 ! -i eth0 -o eth0 -j DROP \
-            || die "Could not isolate upstream-router management forwarding"
-    fi
     for edge_interface in eth1 eth2; do
-        if ! sudo nsenter -t "$router_pid" -n iptables -C INPUT -i "$edge_interface" -d "$MGMT_CIDR" -j DROP >/dev/null 2>&1; then
-            sudo nsenter -t "$router_pid" -n iptables -I INPUT 1 -i "$edge_interface" -d "$MGMT_CIDR" -j DROP \
-                || die "Could not isolate upstream-router management input on ${edge_interface}"
-        fi
+        for cidr in "$MGMT_CIDR" "$HUB_PRIMARY_CIDR"; do
+            if ! sudo nsenter -t "$router_pid" -n iptables -C INPUT -i "$edge_interface" -d "$cidr" -j DROP >/dev/null 2>&1; then
+                sudo nsenter -t "$router_pid" -n iptables -I INPUT 1 -i "$edge_interface" -d "$cidr" -j DROP \
+                    || die "Could not isolate upstream-router management input on ${edge_interface}"
+            fi
+        done
     done
 }
 
@@ -951,10 +1200,12 @@ fi
 
 ensure_fabric_isolation() {
     resolve_fabric_network
+    ensure_admin_host_isolation
     ensure_host_fabric_bridge
     ensure_upstream_router_edge_and_isolation
     ensure_netnode_fabric_default_vlan
     ensure_netnode_isolation
+    ensure_admin_hub_attachment
     ensure_hub_fabric_attachment
     ensure_lab_metallb_fabric_endpoint
     ensure_fabric_provisioning_dns
@@ -1257,6 +1508,7 @@ ensure_containerlab_net_node() {
         || die "A partial Containerlab topology exists without its network node; refusing to redeploy it"
     info "Deploying the repository Containerlab topology on the existing SNO management bridge..."
     sudo env \
+        "ADMIN_NETWORK=$ADMIN_NETWORK" \
         "MGMT_BRIDGE=$MGMT_BRIDGE" \
         "MGMT_CIDR=$MGMT_CIDR" \
         "MGMT_GW=$MGMT_GW" \
@@ -7372,7 +7624,8 @@ PY
 }
 
 assert_fabric_isolation() {
-    local switch_json owner master attached_bridge
+    local switch_json owner master attached_bridge hub_default hub_default_count
+    local hub_admin_ip router_admin_ip
     resolve_fabric_network
     owner="$(cat "/sys/class/net/${FABRIC_BRIDGE}/ifalias" 2>/dev/null || true)"
     [[ "$owner" == "$FABRIC_BRIDGE_OWNER_ALIAS" ]] \
@@ -7398,17 +7651,61 @@ assert_fabric_isolation() {
       and (.[0].vlans[0].flags | index("Egress Untagged") != null)
     ' <<<"$switch_json" >/dev/null \
         || die "Fabric port ${FABRIC_HUB_SWITCH}/${FABRIC_HUB_SWITCH_PORT} is not access VLAN 1 only"
+
+    # Net-node has one fabric address and one administration address, and
+    # the administration address is not reachable from fabric/tenant paths.
     docker exec "$CONTAINERLAB_NET_NODE" sh -c '
       ip -o -4 addr show dev eth1 | grep -Fqw "$1/24"
       ip -o -4 addr show dev eth0 | grep -Fqw "$2/24"
-    ' sh "$FABRIC_NETNODE_ADDRESS" "${MGMT_PREFIX}.30" \
-        || die "The net-node does not have independent fabric and management addresses"
+    ' sh "$FABRIC_NETNODE_ADDRESS" "$ADMIN_NETNODE_ADDRESS" \
+        || die "The net-node does not have independent fabric and administration addresses"
     docker exec "$CONTAINERLAB_NET_NODE" sh -c '
-      iptables -C INPUT -i eth1 -d "$1" -j DROP >/dev/null 2>&1
+      for iface in eth1 eth2 "osacvn+"; do
+        iptables -C INPUT -i "$iface" -d "$1" -j DROP >/dev/null 2>&1
+        iptables -C INPUT -i "$iface" -d "$2" -j DROP >/dev/null 2>&1
+      done
       iptables -C FORWARD -i eth0 ! -o eth0 -j DROP >/dev/null 2>&1
       iptables -C FORWARD ! -i eth0 -o eth0 -j DROP >/dev/null 2>&1
-    ' sh "$MGMT_CIDR" \
-        || die "The net-node management/fabric isolation rules are absent"
+      iptables -C INPUT -i eth0 -j OSAC-ADMIN-IN >/dev/null 2>&1
+    ' sh "$MGMT_CIDR" "$HUB_PRIMARY_CIDR" \
+        || die "The net-node administration/fabric isolation rules are absent"
+
+    # Hub default route must be solely via the fabric net-node; no management
+    # or secondary default route may remain.
+    hub_default="$(hub_node_exec sh -c 'ip route show default')" \
+        || die "Could not read hub default routes"
+    hub_default_count="$(printf '%s\n' "$hub_default" | grep -c . || true)"
+    [[ "$hub_default_count" == 1 && "$hub_default" == *"via ${FABRIC_NETNODE_ADDRESS} dev ${FABRIC_HUB_INTERFACE}"* ]] \
+        || die "Hub default route is not solely via fabric ${FABRIC_NETNODE_ADDRESS} dev ${FABRIC_HUB_INTERFACE}: ${hub_default}"
+    [[ -n "$ADMIN_HUB_INTERFACE" ]] \
+        || die "Hub administration interface was not resolved"
+    hub_admin_ip="$(hub_node_exec sh -c '
+      ip -o -4 addr show dev "$1" | grep -Fqw "$2/24" || exit 1
+      ! ip route show default dev "$1" | grep -q .
+    ' sh "$ADMIN_HUB_INTERFACE" "$ADMIN_HUB_ADDRESS")" \
+        || die "Hub administration interface ${ADMIN_HUB_INTERFACE} lacks ${ADMIN_HUB_ADDRESS}/24 or has an admin default route"
+
+    # The upstream router is a lab edge, not an actor on the admin network.
+    router_admin_ip="$(docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" sh -c \
+        'ip -o -4 addr show | grep -F -- "$1" || true' sh "${ADMIN_PREFIX}." 2>/dev/null || true)"
+    [[ -z "$router_admin_ip" ]] \
+        || die "The upstream router is still attached to the administration network: ${router_admin_ip}"
+
+    # Host bridge must enforce the SSH-only administration policy and must not
+    # masquerade either the admin or hub-primary subnet.
+    sudo iptables -C FORWARD -i "$MGMT_BRIDGE" -o "$MGMT_BRIDGE" -j OSAC-ADMIN-FWD >/dev/null 2>&1 \
+        || die "Administration forwarding policy is absent on ${MGMT_BRIDGE}"
+    sudo iptables -C INPUT -i "$MGMT_BRIDGE" -j OSAC-ADMIN-IN >/dev/null 2>&1 \
+        || die "Administration input policy is absent on ${MGMT_BRIDGE}"
+    sudo iptables -C OUTPUT -o "$MGMT_BRIDGE" -j OSAC-ADMIN-OUT >/dev/null 2>&1 \
+        || die "Administration output policy is absent on ${MGMT_BRIDGE}"
+    if sudo iptables -t nat -C POSTROUTING -s "$MGMT_CIDR" ! -o "$MGMT_BRIDGE" -j MASQUERADE >/dev/null 2>&1; then
+        die "Administration subnet ${MGMT_CIDR} still has host masquerade"
+    fi
+    if sudo iptables -t nat -C POSTROUTING -s "$HUB_PRIMARY_CIDR" ! -o "$HUB_PRIMARY_BRIDGE" -j MASQUERADE >/dev/null 2>&1; then
+        die "Hub primary subnet ${HUB_PRIMARY_CIDR} still has host masquerade"
+    fi
+
     local failsafe
     failsafe="$(docker exec "$CONTAINERLAB_NET_NODE" sh -c '
       ns="$(ip netns list | awk "{print \$1; exit}")"
@@ -7416,10 +7713,10 @@ assert_fabric_isolation() {
       sw="$(ip -o -4 addr show | awk -v v="$1" '\''$0 ~ ("inet " v "/24") {print $2; exit}'\'')"
       [ -n "$sw" ]
       if ip netns exec "$ns" ping -I "$(ip netns exec "$ns" ip -o -4 addr show | awk "/inet 10\.200\./ {sub(/:$/,\"\",\$2); print \$2; exit}")" -c 1 -W 1 "$1" >/dev/null 2>&1; then echo reachable; else echo blocked; fi
-    ' sh "${MGMT_PREFIX}.30" 2>/dev/null || printf unknown)"
+    ' sh "$ADMIN_NETNODE_ADDRESS" 2>/dev/null || printf unknown)"
     [[ "$failsafe" == blocked ]] \
-        || die "A tenant namespace reached the net-node management address (${failsafe})"
-    info "Fabric isolation verified: management ${MGMT_CIDR} is separated from fabric ${FABRIC_SUBNET}."
+        || die "A tenant namespace reached the net-node administration address (${failsafe})"
+    info "Fabric isolation verified: admin ${MGMT_CIDR} and hub primary ${HUB_PRIMARY_CIDR} are isolated from fabric ${FABRIC_SUBNET}; hub default uses net-node ${FABRIC_NETNODE_ADDRESS}."
 }
 
 bmaas_configure_host_ports() {
