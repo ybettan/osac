@@ -1104,12 +1104,25 @@ ip route replace "$fabric_subnet" via "$node_address" dev eth1
     done
 }
 
+resolve_osac_domains() {
+    local ingress_domain base_domain
+    ingress_domain="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' 2>/dev/null)" || return 1
+    base_domain="$(oc get dns.config/cluster -o jsonpath='{.spec.baseDomain}' 2>/dev/null || true)"
+    if [[ -z "$base_domain" && "$ingress_domain" == apps.* ]]; then
+        base_domain="${ingress_domain#apps.}"
+    fi
+    [[ "$ingress_domain" =~ ^[A-Za-z0-9.-]+$ && "$base_domain" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    printf '%s\n%s\n' "$ingress_domain" "$base_domain"
+}
+
 ensure_fabric_provisioning_dns() {
-    local cluster_domain
-    cluster_domain="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')" \
-        || die "Could not read the hub cluster domain for fabric DNS"
-    [[ "$cluster_domain" =~ ^[A-Za-z0-9.-]+$ ]] \
-        || die "The hub cluster domain is invalid"
+    local cluster_domain base_domain
+    local -a domains=()
+    mapfile -t domains < <(resolve_osac_domains) || true
+    [[ "${#domains[@]}" -eq 2 ]] \
+        || die "Could not resolve the hub ingress and base domains for fabric DNS"
+    cluster_domain="${domains[0]}"
+    base_domain="${domains[1]}"
     docker exec -i "$CONTAINERLAB_NET_NODE" sh -c '
 set -eu
 address="$1"
@@ -1119,6 +1132,7 @@ lease_file="$4"
 log_file="$5"
 cluster_domain="$6"
 hub_address="$7"
+base_domain="$8"
 conf="/etc/agentless-net/fabric-default-dnsmasq.conf"
 mkdir -p /etc/agentless-net
 cat >"$conf" <<EOF
@@ -1130,6 +1144,7 @@ bind-interfaces
 no-hosts
 no-resolv
 server=127.0.0.11
+local=/${base_domain}/
 address=/.${cluster_domain}/${hub_address}
 dhcp-range=${dhcp_range},255.255.255.0,12h
 dhcp-option=option:router,${address}
@@ -1143,17 +1158,20 @@ chmod 0600 "$conf"
 if [ -f "$pid_file" ]; then
   old_pid="$(cat "$pid_file" 2>/dev/null || true)"
   if [ -n "$old_pid" ] && tr "\0" " " <"/proc/${old_pid}/cmdline" 2>/dev/null | grep -Fq -- "--conf-file=${conf}"; then
-    if ! nslookup quay.io "$address" >/dev/null 2>&1; then
-      kill "$old_pid" 2>/dev/null || true
-      rm -f "$pid_file"
+    kill "$old_pid" 2>/dev/null || true
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$old_pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$old_pid" 2>/dev/null; then
+      kill -9 "$old_pid" 2>/dev/null || true
     fi
-  else
-    rm -f "$pid_file"
   fi
+  rm -f "$pid_file"
 fi
 ' sh "$FABRIC_DNS_SERVER" "$FABRIC_PROVISIONING_DHCP_RANGE" \
         "$FABRIC_DNS_PID_FILE" "$FABRIC_DNS_LEASE_FILE" "$FABRIC_DNS_LOG_FILE" \
-        "$cluster_domain" "$FABRIC_HUB_ADDRESS" \
+        "$cluster_domain" "$FABRIC_HUB_ADDRESS" "$base_domain" \
         || die "Could not render the lab fabric default VLAN DNS/DHCP configuration"
     if ! docker exec "$CONTAINERLAB_NET_NODE" sh -c \
         'test -s "$1" && nslookup quay.io "$2" >/dev/null 2>&1' \
@@ -1173,9 +1191,10 @@ fi
         docker exec "$CONTAINERLAB_NET_NODE" nslookup quay.io "$FABRIC_DNS_SERVER" >/dev/null 2>&1 \
             || die "The lab fabric default VLAN DNS service did not answer on ${FABRIC_DNS_SERVER}:53"
     fi
-    docker exec "$CONTAINERLAB_NET_NODE" nslookup \
-        "assisted-service-multicluster-engine.${cluster_domain}" "$FABRIC_DNS_SERVER" 2>/dev/null \
-        | grep -Fqw "$FABRIC_HUB_ADDRESS" \
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+        'nslookup -type=A "$1" "$2" 2>/dev/null | grep -Fqw "$3"' \
+        sh "assisted-service-multicluster-engine.${cluster_domain}" \
+        "$FABRIC_DNS_SERVER" "$FABRIC_HUB_ADDRESS" \
         || die "The lab fabric DNS service does not resolve hub Routes to ${FABRIC_HUB_ADDRESS}"
 }
 
@@ -1197,14 +1216,22 @@ ensure_fabric_isolation() {
 }
 
 ensure_hub_fabric_dns() {
+    local attempt
+    local -a domains=()
+    mapfile -t domains < <(resolve_osac_domains) || true
+    [[ "${#domains[@]}" -eq 2 ]] \
+        || die "Could not resolve the hub base domain for fabric DNS"
+    local base_domain="${domains[1]}"
     hub_node_exec sh -c '
 set -eu
 dns_server="$1"
+base_domain="$2"
 mkdir -p /etc/dnsmasq.d
 cat >/etc/dnsmasq.d/10-osac-fabric-upstream.conf <<EOF
 # OSAC lab fabric DNS upstream
 no-resolv
 server=${dns_server}
+local=/${base_domain}/
 EOF
 chmod 0644 /etc/dnsmasq.d/10-osac-fabric-upstream.conf
 if systemctl list-unit-files dnsmasq.service >/dev/null 2>&1; then
@@ -1230,18 +1257,35 @@ getent ahostsv4 quay.io >/dev/null || getent hosts quay.io >/dev/null || {
   echo "hub DNS did not resolve through fabric upstream ${dns_server}" >&2
   exit 1
 }
-' sh "$FABRIC_DNS_SERVER" \
+' sh "$FABRIC_DNS_SERVER" "$base_domain" \
         || die "Could not configure hub DNS to use the fabric upstream"
+    oc delete pods -n openshift-dns \
+        -l dns.operator.openshift.io/daemonset-dns=default \
+        --wait=true --timeout=60s >/dev/null 2>&1 || true
+    for ((attempt = 1; attempt <= 60; attempt++)); do
+        if [[ "$(oc get pods -n openshift-dns \
+            -l dns.operator.openshift.io/daemonset-dns=default \
+            -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{end}' \
+            2>/dev/null || true)" == True ]]; then
+            break
+        fi
+        sleep 2
+    done
+    [[ "$(oc get pods -n openshift-dns \
+        -l dns.operator.openshift.io/daemonset-dns=default \
+        -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{end}' \
+        2>/dev/null || true)" == True ]] \
+        || die "CoreDNS did not become ready after refreshing the lab DNS"
 }
-
 ensure_hub_host_api_entry() {
-    local cluster_domain api_host api_int_host
-    cluster_domain="$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' 2>/dev/null)" \
-        || die "Could not read the hub cluster domain for the host API entry"
-    [[ "$cluster_domain" =~ ^[A-Za-z0-9.-]+$ ]] \
-        || die "The hub cluster domain is invalid: ${cluster_domain:-empty}"
-    api_host="api.${cluster_domain}"
-    api_int_host="api-int.${cluster_domain}"
+    local api_host api_int_host base_domain
+    local -a domains=()
+    mapfile -t domains < <(resolve_osac_domains) || true
+    [[ "${#domains[@]}" -eq 2 ]] \
+        || die "Could not resolve the hub ingress and base domains for the host API entry"
+    base_domain="${domains[1]}"
+    api_host="api.${base_domain}"
+    api_int_host="api-int.${base_domain}"
     sudo sed -i '/# OSAC-9167 lab hub$/d' /etc/hosts \
         || die "Could not refresh the lab hub API host entry"
     printf '%s %s %s # OSAC-9167 lab hub\n' \

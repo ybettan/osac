@@ -4427,7 +4427,9 @@ def test_fabric_default_vlan_dns_keeps_hub_routes_on_the_fabric_endpoint() -> No
     block = function_block("ensure_fabric_provisioning_dns", "ensure_fabric_isolation")
     assert "listen-address=${address}" in block
     assert "interface=eth1" in block
+    assert "local=/${base_domain}/" in block
     assert "address=/.${cluster_domain}/${hub_address}" in block
+    assert "nslookup -type=A" in block
     assert "dhcp-range=${dhcp_range},255.255.255.0,12h" in block
     assert "dhcp-option=option:router,${address}" in block
     assert "dhcp-option=option:dns-server,${address}" in block
@@ -4802,3 +4804,35 @@ exit 0
 """
     result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
     assert result.returncode == 0, result.stderr
+
+
+def test_osac_domains_derive_base_domain_from_dns_config(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    oc = bin_dir / "oc"
+    oc.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  'get ingresses.config/cluster -o jsonpath={.spec.domain}') "
+        "printf 'apps.example.test' ;;\n"
+        "  'get dns.config/cluster -o jsonpath={.spec.baseDomain}') "
+        "printf 'example.test' ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    oc.chmod(0o755)
+    helper = function_block("resolve_osac_domains", "ensure_fabric_provisioning_dns")
+    script = f"""
+set -euo pipefail
+{helper}
+resolve_osac_domains
+"""
+    result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["apps.example.test", "example.test"]
+    host_entry = function_block("ensure_hub_host_api_entry", "ensure_hub_primary_on_fabric")
+    assert 'api_host="api.${base_domain}"' in host_entry
+    assert 'api_int_host="api-int.${base_domain}"' in host_entry
+    hub_dns = function_block("ensure_hub_fabric_dns", "ensure_hub_host_api_entry")
+    assert "local=/${base_domain}/" in hub_dns
+    assert "oc delete pods -n openshift-dns" in hub_dns
