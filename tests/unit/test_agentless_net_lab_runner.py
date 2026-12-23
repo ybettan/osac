@@ -4761,3 +4761,44 @@ def test_outer_edge_nat_only_matches_traffic_from_the_lab_edge_bridge() -> None:
     assert '-D POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
     assert '-A PREROUTING -i "$LAB_EDGE_BRIDGE" -j MARK' in block
     assert 'POSTROUTING -s "$route_spec" -m mark --mark "$LAB_EDGE_NAT_MARK" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
+
+
+def test_tenant_exists_is_false_when_private_get_fails_under_conditional(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    oc = bin_dir / "oc"
+    oc.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  port-forward)\n"
+        "    port=''\n"
+        "    for arg in \"$@\"; do\n"
+        "      case \"$arg\" in *:8001) port=\"${arg%%:*}\" ;; esac\n"
+        "    done\n"
+        '    printf "Forwarding from 127.0.0.1:%s\\n" "$port"\n'
+        "    exec sleep 30\n"
+        "    ;;\n"
+        '  create) printf "fake-token\\n" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    oc.chmod(0o755)
+    grpcurl = bin_dir / "grpcurl"
+    grpcurl.write_text("#!/bin/sh\nexit 69\n")
+    grpcurl.chmod(0o755)
+    helper = (
+        function_block("private_api_call", "quota_default_name")
+        + "\n"
+        + function_block("tenant_exists", "private_api_call")
+    )
+    script = f"""
+set -euo pipefail
+TEMP_DIR={shlex.quote(str(tmp_path))}
+OSAC_NAMESPACE=agentless-lab
+OSAC_TENANT=agentless-lab
+{helper}
+if tenant_exists; then exit 42; fi
+exit 0
+"""
+    result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stderr
