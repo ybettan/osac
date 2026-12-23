@@ -4307,7 +4307,7 @@ def test_resolve_fabric_network_rejects_management_overlap_and_foreign_bridge(tm
         'case "$*" in\n'
         '  "link show br-osac-fabric") exit "${BRIDGE_EXISTS:-1}" ;;\n'
         '  "-o -4 addr show dev br-osac-fabric") printf "%s" "${BRIDGE_ADDRS:-}" ;;\n'
-        '  "link show leaf1-swp4") printf "2: leaf1-swp4@if3: <BROADCAST,MULTICAST,UP> mtu 1500\\n" ;;\n'
+        '  "link show leaf1-swp4") [ "${LEAF_EXISTS:-1}" = 0 ] && exit 1; printf "2: leaf1-swp4@if3: <BROADCAST,MULTICAST,UP> mtu 1500\\n" ;;\n'
         '  "-o link show leaf1-swp4") printf "2: leaf1-swp4@if3: <BROADCAST,MULTICAST,UP> mtu 1500 master br-osac-fabric state forwarding\\n" ;;\n'
         "  *) exit 0 ;;\n"
         "esac\n"
@@ -4381,6 +4381,10 @@ resolve_fabric_network
     assert "unexpected IPv4 address" in result.stderr
 
     environment["BRIDGE_ADDRS"] = "4: br-osac-fabric    inet 192.168.162.2/24 scope global br-osac-fabric\n"
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode == 0, result.stderr
+
+    environment["LEAF_EXISTS"] = "0"
     result = run_bash(tmp_path, script, environment)
     assert result.returncode == 0, result.stderr
 
@@ -4623,3 +4627,121 @@ printf 'INTERFACE=%s\\n' "$FABRIC_HUB_INTERFACE"
         for line in lines
     )
     assert not any("ipv4.gateway 192.168.184.2" in line for line in lines)
+
+
+def test_fabric_isolation_orders_admin_gateway_before_hub_primary_move() -> None:
+    block = function_block("ensure_fabric_isolation", "ensure_hub_fabric_dns")
+    calls = [
+        "ensure_netnode_isolation",
+        "ensure_netnode_hub_gateway",
+        "ensure_admin_hub_attachment",
+        "ensure_hub_host_api_entry",
+        "ensure_hub_primary_on_fabric",
+        "ensure_hub_fabric_attachment",
+    ]
+    positions = [block.index(call) for call in calls]
+    assert positions == sorted(positions)
+
+    gateway = function_block("ensure_netnode_hub_gateway", "ensure_aap_ssh_key")
+    assert gateway.index("while iptables -C FORWARD -j OSAC-ADMIN-ROUTE") \
+        < gateway.index("iptables -I FORWARD 1 -j OSAC-ADMIN-ROUTE")
+    assert gateway.index("while iptables -C INPUT -i eth1") \
+        < gateway.index("iptables -I INPUT 1 -i eth1")
+
+
+def test_hub_primary_static_config_precedes_tap_move_and_persists_domain(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    fixture = tmp_path / "domain.xml"
+    fixture.write_text(
+        "<domain type='kvm'><devices>"
+        "<interface type='network'><mac address='02:00:00:cd:d0:9c'/>"
+        "<source network='test-infra-net-agentless-lab-mgmt'/>"
+        "<model type='virtio'/></interface>"
+        "<interface type='bridge'><mac address='52:54:00:fa:00:10'/>"
+        "<source bridge='br-osac-fabric'/><model type='virtio'/></interface>"
+        "</devices></domain>"
+    )
+    defined = tmp_path / "defined.xml"
+
+    scripts = {
+        "virsh": (
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "net-info test-infra-net-agentless-lab-mgmt") printf "Bridge: br-agentles\\n" ;;\n'
+            '  "domiflist hub-vm") printf " vnet304 network test-infra-net-agentless-lab-mgmt virtio 02:00:00:cd:d0:9c\\n" ;;\n'
+            '  "dumpxml --inactive hub-vm") cat "$DOMAIN_XML" ;;\n'
+            '  define\\ *) cp "$2" "$DEFINED_XML" ;;\n'
+            '  net-destroy*) printf \'virsh %s\\n\' "$*" >>"$CALLS" ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "ip": (
+            "#!/bin/sh\n"
+            'printf \'ip %s\\n\' "$*" >>"$CALLS"\n'
+            'case "$*" in\n'
+            '  "-o link show dev vnet304") '
+            'printf "5226: vnet304: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 '
+            'link/ether fe:00:00:cd:d0:9c brd ff:ff:ff:ff:ff:ff master br-agentles state UNKNOWN\\n" ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "ping": "#!/bin/sh\nprintf 'ping %s\\n' \"$*\" >>\"$CALLS\"\n",
+        "sudo": "#!/bin/sh\nprintf 'sudo %s\\n' \"$*\" >>\"$CALLS\"\nexec \"$@\"\n",
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    helper = function_block("ensure_hub_primary_on_fabric", "ensure_netnode_hub_gateway")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+hub_node_exec() {{ printf 'hub_node_exec\\n' >>"$CALLS"; }}
+MGMT_VM_NAME=hub-vm
+MGMT_LIBVIRT_NET=test-infra-net-agentless-lab-mgmt
+SECONDARY_LIBVIRT_NET=test-infra-secondary-network-agentless-lab-mgmt
+FABRIC_BRIDGE=br-osac-fabric
+HUB_PRIMARY_ADDRESS=192.168.162.10
+HUB_PRIMARY_GW=192.168.162.1
+HUB_FABRIC_GATEWAY=192.168.162.1
+{helper}
+ensure_hub_primary_on_fabric
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "DOMAIN_XML": str(fixture),
+            "DEFINED_XML": str(defined),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    lines = calls.read_text().splitlines()
+    first_hub = lines.index("hub_node_exec")
+    move = next(i for i, line in enumerate(lines)
+                if line == "ip link set dev vnet304 master br-osac-fabric")
+    destroy = next(i for i, line in enumerate(lines)
+                  if line == "virsh net-destroy test-infra-net-agentless-lab-mgmt")
+    assert first_hub < move < destroy
+    assert max(i for i, line in enumerate(lines) if line == "hub_node_exec") > destroy
+    assert any(line.startswith("ping -c1 -W1 192.168.162.10") for line in lines)
+
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(defined).getroot()
+    interfaces = root.findall(".//interface")
+    primary = next(i for i in interfaces
+                   if i.find("mac").attrib["address"] == "02:00:00:cd:d0:9c")
+    assert primary.attrib["type"] == "bridge"
+    source = primary.find("source")
+    assert source.attrib == {"bridge": "br-osac-fabric"}
+    secondary = next(i for i in interfaces
+                     if i.find("mac").attrib["address"] == "52:54:00:fa:00:10")
+    assert secondary.find("source").attrib == {"bridge": "br-osac-fabric"}
