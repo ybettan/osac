@@ -3569,9 +3569,12 @@ private_api_call() {
         grep -Fq "Forwarding from 127.0.0.1:${local_port}" "$port_forward_log" || return 1
 
         admin_token="$(oc create token admin -n "$OSAC_NAMESPACE" --duration=10m)" || return 1
-        grpcurl -insecure -connect-timeout 5 -max-time 30 -format json -format-error \
+        if ! grpcurl -insecure -connect-timeout 5 -max-time 30 -format json -format-error \
             -H "authorization: Bearer ${admin_token}" -d "$request" \
-            "127.0.0.1:${local_port}" "$service"
+            "127.0.0.1:${local_port}" "$service"; then
+            unset admin_token
+            return 1
+        fi
         unset admin_token
     )
 }
