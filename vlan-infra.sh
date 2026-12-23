@@ -1924,7 +1924,7 @@ done
 SH
     if ! docker exec "$CONTAINERLAB_NET_NODE" sh -c \
         'pgrep -x zebra >/dev/null && pgrep -x staticd >/dev/null && vtysh -c "show running-config" >/dev/null 2>&1'; then
-        docker exec "$CONTAINERLAB_NET_NODE" rc-service frr start \
+        docker exec "$CONTAINERLAB_NET_NODE" /usr/lib/frr/frrinit.sh start \
             || die "Could not start FRR on the Containerlab network node"
     fi
     docker exec "$CONTAINERLAB_NET_NODE" sh -c \
