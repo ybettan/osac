@@ -1229,6 +1229,45 @@ ensure_fabric_isolation() {
     ensure_hub_fabric_attachment
     ensure_lab_metallb_fabric_endpoint
     ensure_fabric_provisioning_dns
+    ensure_hub_fabric_dns
+}
+
+ensure_hub_fabric_dns() {
+    hub_node_exec sh -c '
+set -eu
+dns_server="$1"
+mkdir -p /etc/dnsmasq.d
+cat >/etc/dnsmasq.d/10-osac-fabric-upstream.conf <<EOF
+# OSAC lab fabric DNS upstream
+no-resolv
+server=${dns_server}
+EOF
+chmod 0644 /etc/dnsmasq.d/10-osac-fabric-upstream.conf
+if systemctl list-unit-files dnsmasq.service >/dev/null 2>&1; then
+  systemctl restart dnsmasq
+fi
+con="$(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="br-ex" "\$2 == d { print \$1; exit }")"
+local_ip="$(ip -o -4 addr show dev br-ex | awk "{for (i = 1; i <= NF; i++) if (\$i == \"inet\") { split(\$(i + 1), a, \"/\"); print a[1]; exit }}")"
+[ -n "$local_ip" ] || { echo "hub br-ex has no IPv4 address" >&2; exit 1; }
+if [ -n "$con" ]; then
+  nmcli connection modify "$con" ipv4.ignore-auto-dns yes ipv4.dns "$local_ip" >/dev/null
+fi
+search_line="$(grep -E "^search " /etc/resolv.conf | head -n 1 || true)"
+{
+  echo "# OSAC lab fabric DNS only"
+  [ -z "$search_line" ] || printf "%s\n" "$search_line"
+  printf "nameserver %s\n" "$local_ip"
+} >/etc/resolv.conf
+if grep -Eq "^nameserver (192\\.168\\.162\\.1|192\\.168\\.180\\.1)$" /etc/resolv.conf; then
+  echo "management nameserver remains in hub resolv.conf" >&2
+  exit 1
+fi
+getent ahostsv4 quay.io >/dev/null || getent hosts quay.io >/dev/null || {
+  echo "hub DNS did not resolve through fabric upstream ${dns_server}" >&2
+  exit 1
+}
+' sh "$FABRIC_DNS_SERVER" \
+        || die "Could not configure hub DNS to use the fabric upstream"
 }
 
 ensure_aap_ssh_key() {
