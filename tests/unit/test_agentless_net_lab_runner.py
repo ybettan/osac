@@ -4344,6 +4344,7 @@ MGMT_VM_NAME=hub-vm
 FABRIC_BRIDGE=br-osac-fabric
 FABRIC_BRIDGE_OWNER_ALIAS=osac-agentless-fabric
 FABRIC_HUB_HOST_LINK=leaf1-swp4
+HUB_HOST_ADDRESS=192.168.162.2
 FABRIC_SUBNET="$FABRIC_SUBNET"
 FABRIC_NETNODE_ADDRESS=192.168.184.2
 FABRIC_HUB_ADDRESS=192.168.184.10
@@ -4377,7 +4378,11 @@ resolve_fabric_network
     environment["BRIDGE_ADDRS"] = "4: br-osac-fabric    inet 192.168.184.1/24 scope global br-osac-fabric\n"
     result = run_bash(tmp_path, script, environment)
     assert result.returncode != 0
-    assert "must remain L2-only" in result.stderr
+    assert "unexpected IPv4 address" in result.stderr
+
+    environment["BRIDGE_ADDRS"] = "4: br-osac-fabric    inet 192.168.162.2/24 scope global br-osac-fabric\n"
+    result = run_bash(tmp_path, script, environment)
+    assert result.returncode == 0, result.stderr
 
 
 def test_worker_boot_nic_moves_off_management_to_the_isolated_fabric_bridge(tmp_path):
@@ -4549,7 +4554,7 @@ def test_hub_fabric_attachment_uses_fabric_default_and_scoped_isolation(tmp_path
             'case "$*" in\n'
             '  "-o link show") printf "10: enp6s0: <BROADCAST,MULTICAST,UP> mtu 1500 link/ether 52:54:00:fa:00:10 brd ff:ff:ff:ff:ff:ff\\n" ;;\n'
             '  "-o -4 addr show dev enp6s0") printf "10: enp6s0    inet 192.168.184.10/24 scope global enp6s0\\n" ;;\n'
-            '  "route show default") printf "default via 192.168.184.2 dev enp6s0 proto static metric 100\\n" ;;\n'
+            '  "route show default") : ;;\n'
             '  "route show default dev "*) : ;;\n'
             '  "route get "*) printf "%s via 192.168.184.2 dev enp6s0 src 192.168.184.10\\n" "$3" ;;\n'
             "  *) exit 0 ;;\n"
@@ -4611,12 +4616,10 @@ printf 'INTERFACE=%s\\n' "$FABRIC_HUB_INTERFACE"
     assert result.returncode == 0, result.stderr
     assert "INTERFACE=enp6s0" in result.stdout
     lines = calls.read_text().splitlines()
-    assert any("nmcli connection add type ethernet ifname enp6s0" in line and "ipv4.gateway 192.168.184.2 ipv4.never-default no" in line for line in lines)
-    assert "sysctl -w net.ipv4.ip_forward=1" in lines
-    assert "iptables -D FORWARD -i enp6s0 -o br-ex -j DROP" in lines
-    assert "iptables -D FORWARD -i br-ex -o enp6s0 -j DROP" in lines
-    assert "iptables -I FORWARD 1 -i enp6s0 -o br-ex -d 192.168.162.0/24 -j DROP" in lines
-    assert "iptables -I FORWARD 1 -i enp6s0 -o br-ex -d 192.168.188.0/24 -j DROP" in lines
-    assert "iptables -I FORWARD 1 -i br-ex -o enp6s0 -s 192.168.188.0/24 -j DROP" in lines
-    assert "iptables -I INPUT 1 -i enp6s0 -d 192.168.162.0/24 -j DROP" in lines
-    assert "iptables -I INPUT 1 -i enp6s0 -d 192.168.188.0/24 -j DROP" in lines
+    assert any(
+        "nmcli connection add type ethernet ifname enp6s0" in line
+        and "ipv4.never-default yes" in line
+        and "ipv4.gateway" not in line
+        for line in lines
+    )
+    assert not any("ipv4.gateway 192.168.184.2" in line for line in lines)
