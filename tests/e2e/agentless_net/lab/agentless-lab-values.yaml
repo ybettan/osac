@@ -1,6 +1,6 @@
-# AgentlessNet CaaS lab overlay.
+# Shared AgentlessNet lab overlay.
 #
-# Applied after osac-installer/values/caas-ci/instance.yaml so the shared VLAN
+# Applied after osac-installer/values/agentless-lab/instance.yaml so the shared VLAN
 # lab runs one CaaS deployment on the AgentlessNet fabric instead of the
 # provider-networking-disabled CaaS CI profile. DNS settings and credentials are
 # not part of this file: vlan-e2e-caas.sh writes a run-scoped, git-ignored values
@@ -37,5 +37,5 @@ aap:
   instanceGroups:
     networkFulfillment:
       config:
-        AGENTLESS_NET_STATE_FILE: /etc/osac/agentless_network_state_osac_9167.sqlite3
+        AGENTLESS_NET_STATE_FILE: /etc/osac/agentless_network_state_agentless_lab.sqlite3
         AGENTLESS_NET_EXTERNAL_INTERFACE: eth2

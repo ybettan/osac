@@ -3,7 +3,7 @@
 #
 # The shared vlan-infra.sh prepares the SNO, OSAC with BMF, the Containerlab
 # fabric, one reusable virtual BareMetalHost, the bootstrap ExternalIPPool, and
-# the single osac-e2e-ci installation tenant. This runner then executes the
+# the single agentless-lab installation tenant. This runner then executes the
 # selected AgentlessNet networking suite through Fulfillment and verifies the
 # provider datapath with DHCP clients. It does not provision real BMIs.
 set -euo pipefail
@@ -30,7 +30,7 @@ Suites:
 
 Every normal run ensures the shared lab infrastructure is deployed or reused:
 the SNO, OSAC with BMF, the Containerlab fabric, one virtual BareMetalHost, the
-bootstrap ExternalIPPool, and the osac-e2e-ci installation tenant. Set
+bootstrap ExternalIPPool, and the agentless-lab installation tenant. Set
 CUMULUS_VERSION and CUMULUS_VX_IMAGE to the exact guest release and its Boxen
 image. CUMULUS_LAB_ADMIN_KEY defaults to the ignored local lab key path;
 VLAN_E2E_RUN_DIR optionally retains sanitized run evidence.

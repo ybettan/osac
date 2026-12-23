@@ -287,7 +287,7 @@ def test_owned_aap_ssh_key_from_interrupted_run_is_adopted_for_cleanup(tmp_path)
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
 AAP_NETWORKING_SECRET=network-fulfillment-ig
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 AAP_SSH_KEY_SECRET_KEY=AGENTLESS_NET_SSH_PRIVATE_KEY
 AAP_SSH_KEY_SECRET_ANNOTATION=osac.openshift.io/agentless-vn-ssh
 SSH_KEY_CREATED_BY_RUN=false
@@ -1533,8 +1533,8 @@ ssh-keygen() {
     : >"$path"
 }
 source @@RUNNER@@
-OSAC_TENANT=osac-e2e-ci
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_TENANT=agentless-lab
+OSAC_NAMESPACE=agentless-lab
 TEMP_DIR="$(mktemp -d)"
 CLI_BIN=/bin/true
 CLI_CONFIG_DIR="$(mktemp -d)"
@@ -1619,7 +1619,7 @@ def bmaas_suite_script(
     }
     instance = [
         {
-            "metadata": {"name": "agentless-bmaas-fixed-bmi", "tenant": "osac-e2e-ci"},
+            "metadata": {"name": "agentless-bmaas-fixed-bmi", "tenant": "agentless-lab"},
             "status": {
                 "state": "BARE_METAL_INSTANCE_STATE_RUNNING",
                 "network_attachment_statuses": [
@@ -1634,7 +1634,7 @@ def bmaas_suite_script(
                 "metadata": {
                     "name": "bmi-bm-bmi-1",
                     "labels": {"osac.openshift.io/baremetalinstance-uuid": "bm-bmi-1"},
-                    "annotations": {"osac.openshift.io/tenant": "osac-e2e-ci"},
+                    "annotations": {"osac.openshift.io/tenant": "agentless-lab"},
                 },
                 "spec": {"externalHostID": "host-inventory/virtual-bmh-test"},
             }
@@ -1762,7 +1762,7 @@ def test_bmaas_suite_provisions_one_instance_on_the_default_subnet(tmp_path):
 
     journal = json.loads(result.stdout[result.stdout.index("{") :])
     assert journal["prefix"] == "agentless-bmaas-fixed"
-    assert journal["tenant"] == "osac-e2e-ci"
+    assert journal["tenant"] == "agentless-lab"
     assert journal["subnet"] == {"id": "subnet-1", "name": "default-ipv4", "cidr": "10.200.0.0/20"}
     assert journal["bmi"]["ip_address"] == "10.200.1.5"
     assert journal["cleaned"] is True
@@ -1837,10 +1837,10 @@ set -euo pipefail
 die() {{ printf 'ERROR: %s\n' "$*" >&2; exit 1; }}
 info() {{ :; }}
 source {shlex.quote(str(BMAAS_RUNNER))}
-OSAC_TENANT=osac-e2e-ci
+OSAC_TENANT=agentless-lab
 BMAAS_PREFIX=agentless-bmaas-fixed
 CALLS="$(mktemp)"
-bmaas_instance_json() {{ printf '%s\n' '{{"metadata":{{"name":"another-tenant-bmi","tenant":"osac-e2e-ci"}}}}'; }}
+bmaas_instance_json() {{ printf '%s\n' '{{"metadata":{{"name":"another-tenant-bmi","tenant":"agentless-lab"}}}}'; }}
 bmaas_cli() {{ printf 'delete|%s\n' "$*" >>"$CALLS"; }}
 if bmaas_delete_instance bm-bmi-1; then echo "accepted foreign instance"; exit 1; fi
 if [[ -s "$CALLS" ]]; then echo "deleted foreign instance"; exit 1; fi
@@ -1940,12 +1940,12 @@ def test_aap_ca_bundle_combines_osac_and_default_ingress_cas(tmp_path):
     script = f"""
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 AAP_API_CA_FILE={shlex.quote(str(ca_file))}
 die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
 oc() {{
     case "$*" in
-        'get configmap ca-bundle -n osac-e2e-ci -o json') printf '%s' {shlex.quote(osac_config)} ;;
+        'get configmap ca-bundle -n agentless-lab -o json') printf '%s' {shlex.quote(osac_config)} ;;
         'get configmap default-ingress-cert -n openshift-config-managed -o json') printf '%s' {shlex.quote(ingress_config)} ;;
         *) return 2 ;;
     esac
@@ -1968,11 +1968,11 @@ def test_wait_for_existing_provider_deletions_before_suite(tmp_path):
     query_marker = tmp_path / "pending-seen"
     script = f"""
 set -euo pipefail
-NETWORKING_NAMESPACE=osac-e2e-ci
+NETWORKING_NAMESPACE=agentless-lab
 PREEXISTING_PROVIDER_CLEANUP_PENDING=true
 QUERY_MARKER={shlex.quote(str(query_marker))}
 oc() {{
-    [[ "$*" == 'get externalippools,subnets,virtualnetworks -n osac-e2e-ci -o json' ]]
+    [[ "$*" == 'get externalippools,subnets,virtualnetworks -n agentless-lab -o json' ]]
     if [[ ! -e "$QUERY_MARKER" ]]; then
         touch "$QUERY_MARKER"
         printf '%s' '{{"items":[{{"kind":"ExternalIPPool","metadata":{{"name":"stale-pool","deletionTimestamp":"now","finalizers":["pool-finalizer"]}}}}]}}'
@@ -2000,7 +2000,7 @@ def test_pending_provider_deletions_preserve_recovery_access_on_timeout(tmp_path
     script = f"""
 set -euo pipefail
 SECONDS=0
-NETWORKING_NAMESPACE=osac-e2e-ci
+NETWORKING_NAMESPACE=agentless-lab
 PREEXISTING_PROVIDER_CLEANUP_PENDING=false
 oc() {{
     printf '%s' '{{"items":[{{"kind":"ExternalIPPool","metadata":{{"name":"stale-pool","deletionTimestamp":"now","finalizers":["pool-finalizer"]}}}}]}}'
@@ -2097,15 +2097,15 @@ def test_network_attachment_vars_use_stored_subnet_snapshots(tmp_path: Path) -> 
             "apiVersion": "osac.openshift.io/v1alpha1",
             "kind": "Subnet",
             "id": subnet_id,
-            "metadata": {"name": "subnet-test", "namespace": "osac-e2e-ci", "uid": "31234567-89ab-cdef-0123-456789abcdef", "generation": 1},
+            "metadata": {"name": "subnet-test", "namespace": "agentless-lab", "uid": "31234567-89ab-cdef-0123-456789abcdef", "generation": 1},
             "spec": {"ipv4Cidr": "10.0.0.0/28"},
         },
-        "tenant": "osac-e2e-ci",
+        "tenant": "agentless-lab",
         "virtual_network": {
             "apiVersion": "osac.openshift.io/v1alpha1",
             "kind": "VirtualNetwork",
             "id": "41234567-89ab-cdef-0123-456789abcdef",
-            "metadata": {"name": "vn-test", "namespace": "osac-e2e-ci", "uid": "51234567-89ab-cdef-0123-456789abcdef", "generation": 1},
+            "metadata": {"name": "vn-test", "namespace": "agentless-lab", "uid": "51234567-89ab-cdef-0123-456789abcdef", "generation": 1},
             "spec": {"ipv4Cidr": "10.0.0.0/16"},
         },
         "ipam": {"gateway_ipv4": "10.0.0.1", "overlay_ipv4_cidrs": [], "physical_ipv4_cidrs": ["10.0.0.0/28"], "lb_vip_ipv4_cidrs": []},
@@ -2114,7 +2114,7 @@ def test_network_attachment_vars_use_stored_subnet_snapshots(tmp_path: Path) -> 
     script = f"""
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 declare -A CLIENT_BMI_API_ID=([a1]={target_id})
 declare -A CLIENT_ATTACHMENT_UID=([a1]={attachment_uid})
 declare -A CLIENT_PRESERVED_MAC=([a1]=02:00:00:00:00:01)
@@ -2162,8 +2162,8 @@ def test_client_attachment_is_idempotent_and_offboard_reuses_api_id(tmp_path: Pa
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
 AAP_JOB_RESULT_SEQUENCE=0
-OSAC_NAMESPACE=osac-e2e-ci
-OSAC_TENANT=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
+OSAC_TENANT=agentless-lab
 declare -A CLIENT_ATTACHMENT_ACTIVE=()
 declare -A CLIENT_ATTACHMENT_PENDING=()
 declare -A CLIENT_ATTACHMENT_SUBNET=()
@@ -2447,7 +2447,7 @@ def test_runner_stages_are_ordered_and_source_revision_is_pinned():
     assert positions == sorted(positions)
     assert 'IMAGE_SOURCE_COMMIT="$RUNTIME_SOURCE_COMMIT"' in SOURCE
     assert 'IMPLEMENTATION_BRANCH_NAME="${VLAN_E2E_RUNTIME_BRANCH:-e2e}"' in SOURCE
-    assert 'OSAC_PROFILE="${OSAC_PROFILE:-bmaas-ci}"' in SOURCE
+    assert 'OSAC_PROFILE="${OSAC_PROFILE:-agentless-lab}"' in SOURCE
 
 
 def test_agentless_jobs_pin_the_aap_project_revision():
@@ -2898,7 +2898,7 @@ def test_tenant_default_networking_wait_reads_private_tenant_status(tmp_path: Pa
     waiter = function_block("wait_for_tenant_default_networking", "external_ip_pool_list_items")
     tenant = {
         "object": {
-            "id": "osac-e2e-ci",
+            "id": "agentless-lab",
             "status": {
                 "state": "TENANT_STATE_SYNCED",
                 "conditions": [
@@ -2914,7 +2914,7 @@ def test_tenant_default_networking_wait_reads_private_tenant_status(tmp_path: Pa
     }
     script = f"""
 set -euo pipefail
-OSAC_TENANT=osac-e2e-ci
+OSAC_TENANT=agentless-lab
 tenant_private_get() {{ printf '%s\\n' "$TENANT_RESPONSE"; }}
 info() {{ :; }}
 die() {{ printf '%s\\n' "$1" >&2; exit 1; }}
@@ -2995,7 +2995,7 @@ def test_upgrade_values_normalize_empty_legacy_dns_class(
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
 INSTALLER_DIR={shlex.quote(str(installer))}
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 OSAC_PROFILE=bmaas-ci
 helm() {{ cat {shlex.quote(str(previous_values))}; }}
 die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
@@ -3055,7 +3055,7 @@ def test_upgrade_values_translate_legacy_networking_for_the_bmaas_lab(tmp_path: 
 set -euo pipefail
 TEMP_DIR={shlex.quote(str(tmp_path))}
 INSTALLER_DIR={shlex.quote(str(installer))}
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 OSAC_PROFILE=bmaas-ci
 helm() {{ cat {shlex.quote(str(previous_values))}; }}
 die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
@@ -3371,10 +3371,10 @@ def test_external_ip_cr_lookup_can_resolve_pool_during_recovery(tmp_path: Path) 
             {
                 "metadata": {
                     "name": "externalip-abcd1",
-                    "namespace": "osac-e2e-ci",
+                    "namespace": "agentless-lab",
                     "labels": {"osac.openshift.io/externalip-uuid": external_ip_id},
                     "annotations": {
-                        "osac.openshift.io/tenant": "osac-e2e-ci",
+                        "osac.openshift.io/tenant": "agentless-lab",
                     },
                 },
                 "spec": {"pool": pool_id},
@@ -3384,8 +3384,8 @@ def test_external_ip_cr_lookup_can_resolve_pool_during_recovery(tmp_path: Path) 
     }
     script = f"""
 set -euo pipefail
-OSAC_TENANT=osac-e2e-ci
-NETWORKING_NAMESPACE=osac-e2e-ci
+OSAC_TENANT=agentless-lab
+NETWORKING_NAMESPACE=agentless-lab
 EXTERNAL_IP_POOL_ID=
 external_ip_crs_json() {{ printf '%s\\n' "$EXTERNAL_IP_CR_JSON"; }}
 die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
@@ -3406,10 +3406,10 @@ def test_nat_gateway_cr_lookup_accepts_controller_generated_cr_name(tmp_path: Pa
             {
                 "metadata": {
                     "name": "natgateway-hgwmf",
-                    "namespace": "osac-e2e-ci",
+                    "namespace": "agentless-lab",
                     "labels": {"osac.openshift.io/natgateway-uuid": nat_gateway_id},
                     "annotations": {
-                        "osac.openshift.io/tenant": "osac-e2e-ci",
+                        "osac.openshift.io/tenant": "agentless-lab",
                     },
                 },
                 "spec": {"virtualNetwork": "vn-id", "externalIP": "eip-id"},
@@ -3420,8 +3420,8 @@ def test_nat_gateway_cr_lookup_accepts_controller_generated_cr_name(tmp_path: Pa
     helper = function_block("nat_gateway_cr_json", "baremetal_instance_crs_json")
     script = f"""
 set -euo pipefail
-OSAC_TENANT=osac-e2e-ci
-NETWORKING_NAMESPACE=osac-e2e-ci
+OSAC_TENANT=agentless-lab
+NETWORKING_NAMESPACE=agentless-lab
 nat_gateway_crs_json() {{ printf '%s\\n' "$CR_JSON"; }}
 die() {{ printf '%s\\n' "$*" >&2; exit 1; }}
 {helper}
@@ -3486,7 +3486,7 @@ NAT_GATEWAY_UPLINK_BACKUP=
 NAT_GATEWAY_UPLINK_OWNER=
 NAT_GATEWAY_UPLINK_EXPECTED=
 AAP_NETWORKING_SECRET=network-fulfillment-ig
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 TEMP_DIR={shlex.quote(str(temp_dir))}
 PATCH_COUNT=0
 RECOVERY_PATCH_FILE=
@@ -3596,7 +3596,7 @@ NAT_GATEWAY_UPLINK_BACKUP=
 NAT_GATEWAY_UPLINK_OWNER=
 NAT_GATEWAY_UPLINK_EXPECTED=
 AAP_NETWORKING_SECRET=network-fulfillment-ig
-OSAC_NAMESPACE=osac-e2e-ci
+OSAC_NAMESPACE=agentless-lab
 TEMP_DIR={shlex.quote(str(temp_dir))}
 PATCH_COUNT=0
 CONFIG_PATCH_FILE=
@@ -4180,14 +4180,14 @@ def test_dhcp_lease_uniqueness_is_scoped_to_virtual_network(tmp_path):
 
 
 CAAS_RUNNER = REPO_ROOT / "vlan-e2e-caas.sh"
-CAAS_VALUES = REPO_ROOT / "tests/e2e/agentless_net/lab/caas-values.yaml"
+CAAS_VALUES = REPO_ROOT / "tests/e2e/agentless_net/lab/agentless-lab-values.yaml"
 
 
 def test_caas_lab_overlay_and_runner_agree_on_the_provider_profile() -> None:
     runner = CAAS_RUNNER.read_text()
     values = yaml.safe_load(CAAS_VALUES.read_text())
 
-    assert 'export OSAC_PROFILE="${OSAC_PROFILE:-caas-ci}"' in runner
+    assert 'export OSAC_PROFILE="${OSAC_PROFILE:-agentless-lab}"' in runner
     assert "export VLAN_E2E_CAAS_LAB=true" in runner
 
     networking = values["global"]["networking"]

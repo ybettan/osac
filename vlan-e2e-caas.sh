@@ -18,12 +18,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The CaaS lab is a separate profile and a separate lab release. These must be
 # exported before vlan-infra.sh is sourced because it reads them at source time.
-export OSAC_PROFILE="${OSAC_PROFILE:-caas-ci}"
-export OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-caas-ci}"
-export MGMT_CLONE_NAME="${MGMT_CLONE_NAME:-agentless-caas-lab-mgmt}"
-export AGENTLESS_NET_STATE_FILE="${AGENTLESS_NET_STATE_FILE:-/etc/osac/agentless_network_state_osac_9167.sqlite3}"
-export BMAAS_HOST_STATE_FILE="${BMAAS_HOST_STATE_FILE:-${REPO_ROOT}/.artifacts/agentless-net-caas/hosts.json}"
-export BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-caas/host-ports.json}"
+export OSAC_PROFILE="${OSAC_PROFILE:-agentless-lab}"
+export OSAC_NAMESPACE="${OSAC_NAMESPACE:-agentless-lab}"
+export MGMT_CLONE_NAME="${MGMT_CLONE_NAME:-agentless-lab-mgmt}"
+export AGENTLESS_NET_STATE_FILE="${AGENTLESS_NET_STATE_FILE:-/etc/osac/agentless_network_state_agentless_lab.sqlite3}"
+export BMAAS_HOST_STATE_FILE="${BMAAS_HOST_STATE_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/hosts.json}"
+export BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/host-ports.json}"
 # A CaaS worker runs a full RHCOS node; the BMaaS suite's default 8 GiB host is
 # not enough for a reliable install.
 export BMAAS_HOST_CPU="${BMAAS_HOST_CPU:-4}"
