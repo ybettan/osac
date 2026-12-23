@@ -1558,6 +1558,7 @@ bmaas_host_state_file() { printf '%s\n' "$hosts_file"; }
 bmi_gone="$(mktemp)"
 rm -f "$bmi_gone"
 bmaas_private_cli_login() { printf 'private-login\n' >>"$CALLS"; }
+seed_quota_defaults() { :; }
 bmaas_private_cli() {
     printf 'private|%s\n' "$*" >>"$CALLS"
     case "$*" in
@@ -2863,7 +2864,7 @@ def test_agentless_overlay_is_bmaas_only_with_physical_ipam_and_fresh_state() ->
     assert networking["k8sManager"] == ""
     assert networking["networkClass"]["addressPlan"] == {"overlay": 0, "fabric": 1, "lbVip": 0}
     assert overlay["aap"]["instanceGroups"]["networkFulfillment"]["config"] == {
-        "AGENTLESS_NET_STATE_FILE": "/etc/osac/agentless_network_state_osac_6752.sqlite3",
+        "AGENTLESS_NET_STATE_FILE": "/etc/osac/agentless_network_state_osac_7971.sqlite3",
         "AGENTLESS_NET_EXTERNAL_INTERFACE": "eth2",
     }
     assert overlay["operator"]["tenants"] == [{"name": "shared"}]
@@ -4337,6 +4338,8 @@ set -euo pipefail
 die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
 MGMT_BRIDGE=br-agentles
 MGMT_CIDR=192.168.162.0/24
+HUB_PRIMARY_BRIDGE=br-agentles
+HUB_PRIMARY_CIDR=192.168.162.0/24
 MGMT_VM_NAME=hub-vm
 FABRIC_BRIDGE=br-osac-fabric
 FABRIC_BRIDGE_OWNER_ALIAS=osac-agentless-fabric
@@ -4354,7 +4357,7 @@ resolve_fabric_network
     }
     result = run_bash(tmp_path, script, environment)
     assert result.returncode != 0
-    assert "outside the management subnet" in result.stderr
+    assert "outside the administration subnet" in result.stderr
 
     environment = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -4420,3 +4423,200 @@ def test_fabric_default_vlan_dns_keeps_hub_routes_on_the_fabric_endpoint() -> No
     assert "dhcp-option=option:router,${address}" in block
     assert "dhcp-option=option:dns-server,${address}" in block
     assert "192.168.184.240" not in block
+
+def test_resolve_mgmt_network_separates_admin_and_hub_primary(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    virsh = bin_dir / "virsh"
+    virsh.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "net-info test-infra-admin-agentless-lab-mgmt") printf "Name: test-infra-admin-agentless-lab-mgmt\\nActive: yes\\nBridge: br-osac-admin\\n" ;;\n'
+        '  "net-dumpxml test-infra-admin-agentless-lab-mgmt") printf "%s\\n" "<network><forward mode=\'isolated\'/><bridge name=\'br-osac-admin\'/><ip family=\'ipv4\' address=\'192.168.188.1\' prefix=\'24\'/></network>" ;;\n'
+        '  "net-info test-infra-net-agentless-lab-mgmt") printf "Name: test-infra-net-agentless-lab-mgmt\\nActive: yes\\nBridge: br-agentles\\n" ;;\n'
+        '  "net-dumpxml test-infra-net-agentless-lab-mgmt") printf "%s\\n" "<network><bridge name=\'br-agentles\'/><ip family=\'ipv4\' address=\'192.168.162.1\' prefix=\'24\'><dhcp><range start=\'192.168.162.128\' end=\'192.168.162.254\'/></dhcp></ip></network>" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    virsh.chmod(0o755)
+    helper = function_block("ensure_admin_network_defined", "resolve_fabric_network")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+MGMT_LIBVIRT_NET=test-infra-net-agentless-lab-mgmt
+ADMIN_LIBVIRT_NET=test-infra-admin-agentless-lab-mgmt
+ADMIN_BRIDGE=br-osac-admin
+ADMIN_GATEWAY=192.168.188.1
+ADMIN_SUBNET=192.168.188.0/24
+ADMIN_PREFIX=192.168.188
+{helper}
+resolve_mgmt_network
+printf 'MGMT=%s|%s|%s|%s|%s\\n' "$MGMT_BRIDGE" "$MGMT_CIDR" "$MGMT_GW" "$MGMT_PREFIX" "$MGMT_DHCP_RANGES"
+printf 'HUB=%s|%s|%s|%s|%s\\n' "$HUB_PRIMARY_BRIDGE" "$HUB_PRIMARY_CIDR" "$HUB_PRIMARY_GW" "$HUB_PRIMARY_PREFIX" "$HUB_PRIMARY_DHCP_RANGES"
+"""
+    result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stderr
+    assert "MGMT=br-osac-admin|192.168.188.0/24|192.168.188.1|192.168.188|" in result.stdout
+    assert "HUB=br-agentles|192.168.162.0/24|192.168.162.1|192.168.162|192.168.162.128-192.168.162.254" in result.stdout
+
+
+def test_admin_host_isolation_allows_only_ssh_to_admin_endpoints(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    for name in ("iptables", "docker"):
+        path = bin_dir / name
+        if name == "iptables":
+            body = (
+                "#!/bin/sh\n"
+                'printf \'iptables %s\\n\' "$*" >>"$CALLS"\n'
+                'case "$*" in\n'
+                '  "-C "*|*" -C "*) exit 1 ;;\n'
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+        else:
+            body = (
+                "#!/bin/sh\n"
+                'printf \'docker %s\\n\' "$*" >>"$CALLS"\n'
+                'case "$1 $2" in\n'
+                '  "inspect -f") printf "agentless-lab-mgmt\\n" ;;\n'
+                '  "inspect "*) exit 0 ;;\n'
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+        path.write_text(body)
+        path.chmod(0o755)
+    sudo = bin_dir / "sudo"
+    sudo.write_text('#!/bin/sh\nexec "$@"\n')
+    sudo.chmod(0o755)
+    helper = function_block("ensure_admin_host_isolation", "hub_node_exec")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+MGMT_BRIDGE=br-osac-admin
+MGMT_CIDR=192.168.188.0/24
+HUB_PRIMARY_BRIDGE=br-agentles
+HUB_PRIMARY_CIDR=192.168.162.0/24
+ADMIN_NETWORK=agentless-lab-admin
+ADMIN_SWITCH_ONE_ADDRESS=192.168.188.11
+ADMIN_SWITCH_TWO_ADDRESS=192.168.188.12
+ADMIN_NETNODE_ADDRESS=192.168.188.30
+ADMIN_HUB_ADDRESS=192.168.188.10
+ADMIN_GATEWAY=192.168.188.1
+ADMIN_NETNODE_SSH_PORT=2222
+CONTAINERLAB_UPSTREAM_ROUTER=clab-agentless-net-lab-upstream-router
+{helper}
+ensure_admin_host_isolation
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CALLS": str(calls)},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = calls.read_text().splitlines()
+    assert "docker network disconnect -f agentless-lab-mgmt clab-agentless-net-lab-upstream-router" in lines
+    assert "iptables -A OSAC-ADMIN-FWD -s 192.168.188.10/32 -d 192.168.188.11/32 -p tcp --dport 22 -j ACCEPT" in lines
+    assert "iptables -A OSAC-ADMIN-FWD -s 192.168.188.10/32 -d 192.168.188.12/32 -p tcp --dport 22 -j ACCEPT" in lines
+    assert "iptables -A OSAC-ADMIN-FWD -s 192.168.188.10/32 -d 192.168.188.30/32 -p tcp --dport 2222 -j ACCEPT" in lines
+    assert "iptables -A OSAC-ADMIN-FWD -j DROP" in lines
+    assert "iptables -I FORWARD 1 -i br-osac-admin -o br-osac-admin -j OSAC-ADMIN-FWD" in lines
+    assert "iptables -I INPUT 1 -i br-osac-admin -j OSAC-ADMIN-IN" in lines
+    assert "iptables -I OUTPUT 1 -o br-osac-admin -j OSAC-ADMIN-OUT" in lines
+    assert "iptables -t nat -D POSTROUTING -s 192.168.188.0/24 ! -o br-osac-admin -j MASQUERADE" in lines
+    assert "iptables -t nat -D POSTROUTING -s 192.168.162.0/24 ! -o br-agentles -j MASQUERADE" in lines
+
+
+def test_hub_fabric_attachment_uses_fabric_default_and_scoped_isolation(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    scripts = {
+        "virsh": (
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "domiflist hub-vm") printf " -           bridge   br-osac-fabric   virtio   52:54:00:fa:00:10\\n" ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "ip": (
+            "#!/bin/sh\n"
+            'printf \'ip %s\\n\' "$*" >>"$CALLS"\n'
+            'case "$*" in\n'
+            '  "-o link show") printf "10: enp6s0: <BROADCAST,MULTICAST,UP> mtu 1500 link/ether 52:54:00:fa:00:10 brd ff:ff:ff:ff:ff:ff\\n" ;;\n'
+            '  "-o -4 addr show dev enp6s0") printf "10: enp6s0    inet 192.168.184.10/24 scope global enp6s0\\n" ;;\n'
+            '  "route show default") printf "default via 192.168.184.2 dev enp6s0 proto static metric 100\\n" ;;\n'
+            '  "route show default dev "*) : ;;\n'
+            '  "route get "*) printf "%s via 192.168.184.2 dev enp6s0 src 192.168.184.10\\n" "$3" ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "nmcli": (
+            "#!/bin/sh\n"
+            'printf \'nmcli %s\\n\' "$*" >>"$CALLS"\n'
+            'case "$*" in\n'
+            '  "-t -f NAME connection show") printf "other\\n" ;;\n'
+            '  "-t -f DEVICE,NAME connection show --active") : ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "iptables": (
+            "#!/bin/sh\n"
+            'printf \'iptables %s\\n\' "$*" >>"$CALLS"\n'
+            'case "$*" in\n'
+            '  "-C "*|*" -C "*) exit 1 ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+        "sysctl": (
+            "#!/bin/sh\n"
+            'printf \'sysctl %s\\n\' "$*" >>"$CALLS"\n'
+            'case "$*" in\n'
+            '  "-n net.ipv4.ip_forward") printf "1\\n" ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        ),
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    helper = function_block("ensure_hub_fabric_attachment", "ensure_lab_metallb_fabric_endpoint")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+hub_node_exec() {{ "$@"; }}
+MGMT_VM_NAME=hub-vm
+FABRIC_HUB_MAC=52:54:00:fa:00:10
+FABRIC_BRIDGE=br-osac-fabric
+FABRIC_HUB_ADDRESS=192.168.184.10
+FABRIC_NETNODE_ADDRESS=192.168.184.2
+FABRIC_EXTERNAL_SUBNETS=(10.200.0.0/16 198.18.0.0/24 192.0.2.0/24)
+HUB_PRIMARY_CIDR=192.168.162.0/24
+MGMT_CIDR=192.168.188.0/24
+{helper}
+ensure_hub_fabric_attachment
+printf 'INTERFACE=%s\\n' "$FABRIC_HUB_INTERFACE"
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CALLS": str(calls)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "INTERFACE=enp6s0" in result.stdout
+    lines = calls.read_text().splitlines()
+    assert any("nmcli connection add type ethernet ifname enp6s0" in line and "ipv4.gateway 192.168.184.2 ipv4.never-default no" in line for line in lines)
+    assert "sysctl -w net.ipv4.ip_forward=1" in lines
+    assert "iptables -D FORWARD -i enp6s0 -o br-ex -j DROP" in lines
+    assert "iptables -D FORWARD -i br-ex -o enp6s0 -j DROP" in lines
+    assert "iptables -I FORWARD 1 -i enp6s0 -o br-ex -d 192.168.162.0/24 -j DROP" in lines
+    assert "iptables -I FORWARD 1 -i enp6s0 -o br-ex -d 192.168.188.0/24 -j DROP" in lines
+    assert "iptables -I FORWARD 1 -i br-ex -o enp6s0 -s 192.168.188.0/24 -j DROP" in lines
+    assert "iptables -I INPUT 1 -i enp6s0 -d 192.168.162.0/24 -j DROP" in lines
+    assert "iptables -I INPUT 1 -i enp6s0 -d 192.168.188.0/24 -j DROP" in lines
