@@ -3,7 +3,7 @@
 #
 # The shared vlan-infra.sh prepares the SNO, OSAC with BMF, the Containerlab
 # fabric, one reusable virtual BareMetalHost, the bootstrap ExternalIPPool, and
-# the single osac-e2e-ci installation tenant. This runner then creates one
+# the single agentless-lab installation tenant. This runner then creates one
 # BareMetalInstance in that existing tenant, attaches it to the tenant's default
 # Subnet, and verifies that DHCP assigned it an address inside that Subnet. The
 # only other resources it creates are the inputs a BMI needs (a disk image, an
@@ -782,7 +782,7 @@ if [[ "$#" -gt 0 && "$1" == --help || "$#" -eq 1 && "$1" == -h ]]; then
 Usage: bash ./vlan-e2e-bmaas.sh [--cleanup]
 
 Run the real BMaaS-to-AgentlessNet E2E against the local shared VLAN lab using
-the existing osac-e2e-ci installation tenant and its default Subnet. The shared
+the existing agentless-lab installation tenant and its default Subnet. The shared
 infrastructure step prepares or reuses OSAC with BMF, one virtual BareMetalHost,
 the Containerlab fabric, the bootstrap ExternalIPPool, and the tenant. This
 runner creates exactly one BareMetalInstance attached to the tenant's default

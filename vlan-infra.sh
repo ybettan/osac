@@ -39,7 +39,7 @@ MGMT_VM_NAME="test-infra-cluster-${MGMT_CLONE_NAME}-master-0"
 MGMT_LIBVIRT_NET="test-infra-net-${MGMT_CLONE_NAME}"
 SNO_FLAVOR="${SNO_FLAVOR:-sno-4-22}"
 SNO_IMAGE="${SNO_IMAGE:-quay.io/osac-project/cluster-flavors:sno-4-22}"
-OSAC_PROFILE="${OSAC_PROFILE:-bmaas-ci}"
+OSAC_PROFILE="${OSAC_PROFILE:-agentless-lab}"
 PULL_SECRET="${PULL_SECRET:-${OSAC_PULL_SECRET_PATH:-${INSTALLER_DIR}/values/${OSAC_PROFILE}/pull-secret.json}}"
 AAP_LICENSE_FILE="${AAP_LICENSE_FILE:-${INSTALLER_DIR}/values/${OSAC_PROFILE}/license.zip}"
 OSAC_INSTALL_MODE="${OSAC_INSTALL_MODE:-auto}"
@@ -74,13 +74,13 @@ VLAN_E2E_REUSE_INFRA="${VLAN_E2E_REUSE_INFRA:-false}"
 DHCP_CLIENT_PREFIX="${DHCP_CLIENT_PREFIX:-osac6752-$(date -u +%Y%m%d%H%M%S)}"
 IMPLEMENTATION_BRANCH_NAME="${VLAN_E2E_RUNTIME_BRANCH:-e2e}"
 
-BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-bmaas/host-ports.json}"
+BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/host-ports.json}"
 
 # The CaaS runner installs a second lab-only profile: caas-ci plus an
 # AgentlessNet overlay that enables provider networking, CaaS, and the guest
 # ingress address range. The BMaaS/VMaaS defaults above stay unchanged.
-VLAN_E2E_CAAS_LAB="${VLAN_E2E_CAAS_LAB:-false}"
-CAAS_VALUES_FILE="${CAAS_VALUES_FILE:-${FABRIC_DIR}/caas-values.yaml}"
+VLAN_E2E_CAAS_LAB="${VLAN_E2E_CAAS_LAB:-true}"
+CAAS_VALUES_FILE="${CAAS_VALUES_FILE:-${FABRIC_DIR}/agentless-lab-values.yaml}"
 CAAS_WORKER_INSTANCE_TYPE="${CAAS_WORKER_INSTANCE_TYPE:-ci-worker-bm}"
 # Optional run-scoped values file (0600) written by the CaaS runner for DNS
 # settings and credentials that must not live in Git.
@@ -219,12 +219,12 @@ resolve_aap_main_base() {
     return 1
 }
 
-OSAC_NAMESPACE="${OSAC_NAMESPACE:-osac-e2e-ci}"
-OSAC_TENANT="${OSAC_TENANT:-osac-e2e-ci}"
+OSAC_NAMESPACE="${OSAC_NAMESPACE:-agentless-lab}"
+OSAC_TENANT="${OSAC_TENANT:-agentless-lab}"
 OSAC_SERVICE_ACCOUNT="${OSAC_SERVICE_ACCOUNT:-osac-operator}"
 OSAC_BMAAS_NAMESPACE="${OSAC_BMAAS_NAMESPACE:-osac-baremetalinstance}"
 NETWORKING_NAMESPACE="${OSAC_NETWORKING_NAMESPACE:-${OSAC_NAMESPACE}}"
-AGENTLESS_NET_STATE_FILE="${AGENTLESS_NET_STATE_FILE:-/etc/osac/agentless_network_state_osac_6752.sqlite3}"
+AGENTLESS_NET_STATE_FILE="${AGENTLESS_NET_STATE_FILE:-/etc/osac/agentless_network_state_agentless_lab.sqlite3}"
 LEGACY_AGENTLESS_NET_STATE_FILE="/etc/osac/agentless_network_state.sqlite3"
 LEGACY_AGENTLESS_STATE_CAPTURED=false
 LEGACY_AGENTLESS_STATE_PRESENT=false
@@ -2389,7 +2389,7 @@ PY
     INVENTORY_CONFIGMAP_EXPECTED="$expected_inventory"
     configmap_json="$(oc get configmap "$AAP_NETWORKING_SECRET" -n "$OSAC_NAMESPACE" -o json)" \
         || die "The existing network-fulfillment-ig ConfigMap is missing"
-    configured_state_file="$(jq -r '.data.AGENTLESS_NET_STATE_FILE // "/etc/osac/agentless_network_state_osac_6752.sqlite3"' <<<"$configmap_json")"
+    configured_state_file="$(jq -r '.data.AGENTLESS_NET_STATE_FILE // "/etc/osac/agentless_network_state_agentless_lab.sqlite3"' <<<"$configmap_json")"
     [[ "$configured_state_file" == "$AGENTLESS_NET_STATE_FILE" ]] \
         || die "AGENTLESS_NET_STATE_FILE differs from the value configured in network-fulfillment-ig"
     existing_inventory="$(jq -r '.data.AGENTLESS_NET_VN_INVENTORY // ""' <<<"$configmap_json")"
@@ -7342,7 +7342,7 @@ bmaas_test_infra_ref() {
 }
 
 bmaas_host_state_file() {
-    printf '%s\n' "${BMAAS_HOST_STATE_FILE:-${REPO_ROOT}/.artifacts/agentless-net-bmaas/hosts.json}"
+    printf '%s\n' "${BMAAS_HOST_STATE_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/hosts.json}"
 }
 
 bmaas_activate_ironic() {
@@ -7915,8 +7915,8 @@ vlan_infra_init() {
     [[ "$VLAN_E2E_CAAS_LAB" == true || "$VLAN_E2E_CAAS_LAB" == false ]] \
         || die "VLAN_E2E_CAAS_LAB must be true or false"
     if [[ "$VLAN_E2E_CAAS_LAB" == true ]]; then
-        [[ "$OSAC_PROFILE" == caas-ci ]] \
-            || die "The CaaS lab requires OSAC_PROFILE=caas-ci; got ${OSAC_PROFILE}"
+        [[ "$OSAC_PROFILE" == agentless-lab || "$OSAC_PROFILE" == caas-ci ]] \
+            || die "The shared AgentlessNet lab requires OSAC_PROFILE=agentless-lab; got ${OSAC_PROFILE}"
         [[ -f "$CAAS_VALUES_FILE" ]] \
             || die "The CaaS lab values overlay is missing: ${CAAS_VALUES_FILE}"
         [[ "$CAAS_WORKER_INSTANCE_TYPE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
