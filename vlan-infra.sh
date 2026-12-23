@@ -521,7 +521,6 @@ ensure_admin_network_defined() {
         cat >"$xml" <<EOF
 <network>
   <name>${ADMIN_LIBVIRT_NET}</name>
-  <forward mode='isolated'/>
   <bridge name='${ADMIN_BRIDGE}' stp='on' delay='0'/>
   <ip family='ipv4' address='${ADMIN_GATEWAY}' prefix='${ADMIN_SUBNET#*/}'/>
   <dns enable='no'/>
