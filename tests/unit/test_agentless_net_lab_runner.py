@@ -4522,6 +4522,16 @@ def test_caas_lab_refuses_to_convert_an_incompatible_release() -> None:
     assert "mode 0600" in up_block
 
 
+def test_caas_lab_applies_run_scoped_values_to_existing_release() -> None:
+    start = INFRA_SOURCE.index("\n    if [[ \"$OSAC_INSTALL_MODE\" == auto")
+    end = INFRA_SOURCE.index("\nif [[ \"$OSAC_INSTALL_MODE\" == install", start)
+    block = INFRA_SOURCE[start:end]
+
+    assert 'OSAC_INSTALL_MODE" == auto && -z "$VLAN_E2E_EXTRA_VALUES_FILE"' in block
+    assert "prepare_upgrade_values" in block
+    assert 'upgrade_values_args+=(--values "$VLAN_E2E_EXTRA_VALUES_FILE")' in INFRA_SOURCE
+
+
 def test_caas_runner_cleans_up_only_through_the_run_journal() -> None:
     runner = CAAS_RUNNER.read_text()
 
