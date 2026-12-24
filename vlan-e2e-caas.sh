@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the real CaaS-on-AgentlessNet journey on the shared VLAN development lab.
 #
-# The shared vlan-infra.sh prepares the SNO, OSAC with the CaaS lab profile, the
+# The shared vlan-infra.sh prepares the SNO, OSAC with the shared lab profile, the
 # Containerlab fabric, and one reusable virtual BareMetalHost wired to it, then
 # ensures the installation tenant and its default networking. This runner then
 # creates one tenant Cluster with one bare-metal worker, lets CaaS create the
@@ -16,8 +16,8 @@ umask 077
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# The CaaS lab is a separate profile and a separate lab release. These must be
-# exported before vlan-infra.sh is sourced because it reads them at source time.
+# The shared lab profile, namespace, and tenant must be exported before
+# vlan-infra.sh is sourced because it reads them at source time.
 export OSAC_PROFILE="${OSAC_PROFILE:-agentless-lab}"
 export OSAC_NAMESPACE="${OSAC_NAMESPACE:-agentless-lab}"
 export MGMT_CLONE_NAME="${MGMT_CLONE_NAME:-agentless-lab-mgmt}"
@@ -49,9 +49,10 @@ CLEANUP_MODE=false
 # CaaS publishes its API and ingress names through the configured DNS backend.
 # A lab without managed DNS cannot prove the published path, so these are
 # required and never defaulted to a fake backend.
+CAAS_DNS_CREDENTIALS_FILE="${CAAS_DNS_CREDENTIALS_FILE:-${REPO_ROOT}/../osac-test-infra.secrets}"
 CAAS_DNS_CLASS="${CAAS_DNS_CLASS:-dns.route53.dns}"
-CAAS_DNS_ZONE="${CAAS_DNS_ZONE:-}"
-CAAS_BASE_DOMAIN="${CAAS_BASE_DOMAIN:-}"
+CAAS_DNS_ZONE="${CAAS_DNS_ZONE:-ecoeng-osac-ci.devcluster.openshift.com}"
+CAAS_BASE_DOMAIN="${CAAS_BASE_DOMAIN:-$CAAS_DNS_ZONE}"
 CAAS_AWS_ACCESS_KEY_ID="${CAAS_AWS_ACCESS_KEY_ID:-}"
 CAAS_AWS_SECRET_ACCESS_KEY="${CAAS_AWS_SECRET_ACCESS_KEY:-}"
 
@@ -62,7 +63,6 @@ CAAS_PROBE_UPLINK_INTERFACE="${CAAS_PROBE_UPLINK_INTERFACE:-eth2}"
 CAAS_PROBE_CLIENT_INTERFACE="${CAAS_PROBE_CLIENT_INTERFACE:-eth1}"
 CAAS_PROBE_NODE_ADDRESS="${CAAS_PROBE_NODE_ADDRESS:-192.0.2.1}"
 CAAS_PROBE_CLIENT_ADDRESS="${CAAS_PROBE_CLIENT_ADDRESS:-192.0.2.2}"
-CAAS_PROBE_HOSTS_MARKER="# osac-caas-e2e"
 CAAS_PROBE_LINK_CIDR_SUFFIX=30
 
 # --- Run identity ----------------------------------------------------------------
@@ -70,7 +70,7 @@ CAAS_PREFIX_BASE="${CAAS_PREFIX_BASE:-agentless-caas}"
 CAAS_RUN_ID="${OSAC_CAAS_RUN_ID:-agentless-caas}"
 CAAS_RUN_LABEL="${OSAC_CAAS_RUN_LABEL:-$(date -u +%Y%m%d%H%M%S)}"
 CAAS_PREFIX="${CAAS_PREFIX_BASE}-${CAAS_RUN_LABEL}"
-CAAS_CLUSTER_TEMPLATE="${CAAS_CLUSTER_TEMPLATE:-osac.templates.ocp_small}"
+CAAS_CLUSTER_TEMPLATE="${CAAS_CLUSTER_TEMPLATE:-ocp-small}"
 CAAS_CLUSTER_VERSION="${CAAS_CLUSTER_VERSION:-4.22.0}"
 CAAS_APP_IMAGE="${CAAS_APP_IMAGE:-busybox:1.36.1}"
 CAAS_WORKER_CPU="${CAAS_WORKER_CPU:-4}"
@@ -95,6 +95,13 @@ caas_subnet_api_json=""
 CAAS_GUEST_KUBECONFIG=""
 CAAS_GUEST_SERVER=""
 CAAS_GUEST_FORWARD_PID=""
+CAAS_HCP_NAMESPACE=""
+CAAS_POOL_CIDR=""
+CAAS_API_IP=""
+CAAS_API_INT_HOST=""
+CAAS_INGRESS_WILDCARD=""
+CAAS_API_CA_FILE=""
+CAAS_INGRESS_CA_FILE=""
 
 caas_journal_path() {
     printf '%s/%s.json' \
@@ -131,9 +138,13 @@ caas_journal_write() {
         --arg worker_bmi_id "${CAAS_WORKER_BMI_ID:-}" \
         --arg worker_ip "${CAAS_WORKER_IP:-}" \
         --arg api_host "${CAAS_API_HOST:-}" \
+        --arg api_int_host "${CAAS_API_INT_HOST:-}" \
         --arg api_port "${CAAS_API_PORT:-}" \
+        --arg api_ip "${CAAS_API_IP:-}" \
         --arg ingress_ip "${CAAS_INGRESS_IP:-}" \
+        --arg ingress_wildcard "${CAAS_INGRESS_WILDCARD:-}" \
         --arg route_host "${CAAS_ROUTE_HOST:-}" \
+        --arg dns_zone "${CAAS_DNS_ZONE:-}" \
         --arg pool_id "${CAAS_POOL_ID:-}" \
         --arg pool_cidr "${CAAS_POOL_CIDR:-}" \
         --argjson pool_allocated "${CAAS_POOL_ALLOCATED:-0}" \
@@ -155,7 +166,9 @@ caas_journal_write() {
           cluster: {id: $cluster_id, name: $cluster_name, cluster_order: $co_name},
           guest: {namespace: $guest_namespace, route_host: $route_host},
           worker: {bmi_id: $worker_bmi_id, ip_address: $worker_ip},
-          endpoints: {api_host: $api_host, api_port: $api_port, ingress_ip: $ingress_ip},
+          dns: {zone: $dns_zone},
+          endpoints: {api_host: $api_host, api_int_host: $api_int_host, api_port: $api_port,
+            api_ip: $api_ip, ingress_ip: $ingress_ip, ingress_wildcard: $ingress_wildcard},
           external_ip_pool: {id: $pool_id, cidr: $pool_cidr, allocated: $pool_allocated},
           cleaned: $cleaned,
           cleanup_errors: $cleanup_errors
@@ -183,8 +196,12 @@ caas_journal_load() {
     CAAS_WORKER_BMI_ID="$(jq -er '.worker.bmi_id // ""' <<<"$json")" || return 1
     CAAS_WORKER_IP="$(jq -er '.worker.ip_address // ""' <<<"$json")" || return 1
     CAAS_API_HOST="$(jq -er '.endpoints.api_host // ""' <<<"$json")" || return 1
+    CAAS_API_INT_HOST="$(jq -er '.endpoints.api_int_host // ""' <<<"$json")" || return 1
     CAAS_API_PORT="$(jq -er '.endpoints.api_port // ""' <<<"$json")" || return 1
     CAAS_INGRESS_IP="$(jq -er '.endpoints.ingress_ip // ""' <<<"$json")" || return 1
+    CAAS_API_IP="$(jq -er '.endpoints.api_ip // ""' <<<"$json")" || return 1
+    CAAS_INGRESS_WILDCARD="$(jq -er '.endpoints.ingress_wildcard // ""' <<<"$json")" || return 1
+    CAAS_DNS_ZONE="$(jq -r '.dns.zone // ""' <<<"$json")" || return 1
     CAAS_POOL_ID="$(jq -er '.external_ip_pool.id // ""' <<<"$json")" || return 1
     CAAS_POOL_CIDR="$(jq -er '.external_ip_pool.cidr // ""' <<<"$json")" || return 1
     CAAS_POOL_ALLOCATED="$(jq -er '.external_ip_pool.allocated // 0' <<<"$json")" || return 1
@@ -201,6 +218,72 @@ caas_json_list() {
     # The CLI prints a single object for one match, an array otherwise, and
     # can concatenate documents. Normalize all of those to one JSON array.
     jq -s 'if length == 1 and (.[0] | type) == "array" then .[0] else . end'
+}
+
+caas_load_dns_credentials() {
+    local file="$CAAS_DNS_CREDENTIALS_FILE"
+    local temp
+    local -a values=()
+    [[ "$CAAS_DNS_CLASS" == dns.route53.dns ]] || return 0
+    if [[ -n "$CAAS_AWS_ACCESS_KEY_ID" || -n "$CAAS_AWS_SECRET_ACCESS_KEY" ]]; then
+        [[ -n "$CAAS_AWS_ACCESS_KEY_ID" && -n "$CAAS_AWS_SECRET_ACCESS_KEY" ]] \
+            || die "Set both CAAS_AWS_ACCESS_KEY_ID and CAAS_AWS_SECRET_ACCESS_KEY, or neither to read them from ${file}"
+        return 0
+    fi
+    [[ -n "$file" ]] || die "CAAS_DNS_CREDENTIALS_FILE is required when CAAS_AWS_ACCESS_KEY_ID and CAAS_AWS_SECRET_ACCESS_KEY are unset"
+    [[ ! -L "$file" ]] || die "The Route 53 credentials file ${file} must not be a symlink"
+    [[ -f "$file" ]] || die "The Route 53 credentials file ${file} does not exist or is not a regular file"
+    [[ "$(stat -c '%u' "$file")" == "$(id -u)" ]] \
+        || die "The Route 53 credentials file ${file} must be owned by the current user"
+    [[ "$(stat -c '%a' "$file")" == 600 ]] \
+        || die "The Route 53 credentials file ${file} must have mode 0600"
+    temp="${TEMP_DIR}/caas-dns-credentials.parsed"
+    (umask 077; python3 - "$file" >"$temp" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+
+path = pathlib.Path(sys.argv[1])
+metadata = path.lstat()
+if not stat.S_ISREG(metadata.st_mode):
+    raise SystemExit("credentials file must be a regular file")
+if metadata.st_uid != os.getuid():
+    raise SystemExit("credentials file must be owned by the current user")
+if stat.S_IMODE(metadata.st_mode) != 0o600:
+    raise SystemExit("credentials file must have mode 0600")
+required = ("ROUTE53_AWS_ACCESS_KEY_ID", "ROUTE53_AWS_SECRET_ACCESS_KEY")
+found = {}
+for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].strip()
+    if "=" not in line:
+        raise SystemExit(f"malformed credentials file line {number}")
+    key, value = line.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    if key in required:
+        if key in found:
+            raise SystemExit(f"duplicate {key}")
+        found[key] = value
+for key in required:
+    if not found.get(key):
+        raise SystemExit(f"missing or empty {key}")
+sys.stdout.buffer.write(found[required[0]].encode() + b"\0" + found[required[1]].encode() + b"\0")
+PY
+    ) || { rm -f -- "$temp"; die "Could not read Route 53 credentials from ${file}"; }
+    mapfile -d '' -t values <"$temp" || { rm -f -- "$temp"; die "Could not parse Route 53 credentials from ${file}"; }
+    rm -f -- "$temp"
+    [[ ${#values[@]} -eq 2 && -n "${values[0]}" && -n "${values[1]}" ]] \
+        || die "Route 53 credentials file ${file} must provide ROUTE53_AWS_ACCESS_KEY_ID and ROUTE53_AWS_SECRET_ACCESS_KEY"
+    CAAS_AWS_ACCESS_KEY_ID="${values[0]}"
+    CAAS_AWS_SECRET_ACCESS_KEY="${values[1]}"
+    unset values
 }
 
 caas_cli() {
@@ -240,20 +323,62 @@ caas_validate_inputs() {
         || die "OSAC_CAAS_RUN_ID must be a safe file name"
     [[ "$CAAS_RUN_LABEL" =~ ^[a-z0-9][a-z0-9-]{0,20}$ ]] \
         || die "OSAC_CAAS_RUN_LABEL must be a lowercase DNS label suffix of at most 21 characters"
+    CAAS_DNS_ZONE="${CAAS_DNS_ZONE%.}"
+    CAAS_BASE_DOMAIN="${CAAS_BASE_DOMAIN%.}"
     [[ -n "$CAAS_DNS_ZONE" ]] \
         || die "CAAS_DNS_ZONE is required: set it to the managed DNS zone that serves the CaaS endpoints"
     [[ -n "$CAAS_BASE_DOMAIN" ]] \
         || die "CAAS_BASE_DOMAIN is required: set it to the hosted-cluster base domain (for example clusters.example.test)"
     [[ "$CAAS_DNS_ZONE" != *" "* && "$CAAS_BASE_DOMAIN" != *" "* ]] \
         || die "CAAS_DNS_ZONE and CAAS_BASE_DOMAIN must not contain spaces"
+    [[ "$CAAS_BASE_DOMAIN" == "$CAAS_DNS_ZONE" || "$CAAS_BASE_DOMAIN" == *".${CAAS_DNS_ZONE}" ]] \
+        || die "CAAS_BASE_DOMAIN must equal CAAS_DNS_ZONE or be a subdomain of it"
     if [[ "$CAAS_DNS_CLASS" == dns.route53.dns ]]; then
         [[ -n "$CAAS_AWS_ACCESS_KEY_ID" && -n "$CAAS_AWS_SECRET_ACCESS_KEY" ]] \
             || die "CAAS_DNS_CLASS=dns.route53.dns requires CAAS_AWS_ACCESS_KEY_ID and CAAS_AWS_SECRET_ACCESS_KEY"
     fi
-    [[ "$CAAS_CLUSTER_TEMPLATE" =~ ^osac\.templates\.[A-Za-z0-9_]+$ ]] \
-        || die "CAAS_CLUSTER_TEMPLATE must name an osac.templates role"
+    [[ "$CAAS_CLUSTER_TEMPLATE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] \
+        || die "CAAS_CLUSTER_TEMPLATE must name a published ClusterTemplate"
     [[ "$CAAS_WORKER_CPU" =~ ^[1-9][0-9]*$ && "$CAAS_WORKER_MEMORY_GB" =~ ^[1-9][0-9]*$ ]] \
         || die "CAAS_WORKER_CPU and CAAS_WORKER_MEMORY_GB must be positive integers"
+}
+
+caas_assert_dns_configuration() {
+    local cm_json secret_json actual supported domain found expected_id expected_secret deployed_id deployed_secret
+    local -a domains=()
+    cm_json="$(oc get configmap cluster-fulfillment-ig -n "$OSAC_NAMESPACE" -o json)" \
+        || die "Could not read the cluster-fulfillment-ig ConfigMap in ${OSAC_NAMESPACE}"
+    actual="$(jq -r '.data.DNS_CLASS // ""' <<<"$cm_json")"
+    [[ "$actual" == "$CAAS_DNS_CLASS" ]] \
+        || die "The deployed cluster-fulfillment-ig ConfigMap has DNS_CLASS=${actual:-unset}, expected ${CAAS_DNS_CLASS}; run with OSAC_INSTALL_MODE=upgrade to apply the configured DNS settings"
+    actual="$(jq -r '.data.DNS_ZONE // ""' <<<"$cm_json")"
+    [[ "$actual" == "$CAAS_DNS_ZONE" ]] \
+        || die "The deployed cluster-fulfillment-ig ConfigMap has DNS_ZONE=${actual:-unset}, expected ${CAAS_DNS_ZONE}; run with OSAC_INSTALL_MODE=upgrade to apply the configured DNS settings"
+    actual="$(jq -r '.data.EXTERNAL_ACCESS_BASE_DOMAIN // ""' <<<"$cm_json")"
+    [[ "$actual" == "$CAAS_BASE_DOMAIN" ]] \
+        || die "The deployed cluster-fulfillment-ig ConfigMap has EXTERNAL_ACCESS_BASE_DOMAIN=${actual:-unset}, expected ${CAAS_BASE_DOMAIN}; run with OSAC_INSTALL_MODE=upgrade to apply the configured DNS settings"
+    actual="$(jq -r '.data.HOSTED_CLUSTER_BASE_DOMAIN // ""' <<<"$cm_json")"
+    [[ "$actual" == "$CAAS_BASE_DOMAIN" ]] \
+        || die "The deployed cluster-fulfillment-ig ConfigMap has HOSTED_CLUSTER_BASE_DOMAIN=${actual:-unset}, expected ${CAAS_BASE_DOMAIN}; run with OSAC_INSTALL_MODE=upgrade to apply the configured DNS settings"
+    supported="$(jq -r '.data.EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS // ""' <<<"$cm_json")"
+    found=false
+    IFS=',' read -r -a domains <<<"$supported"
+    for domain in "${domains[@]}"; do
+        domain="${domain// /}"
+        [[ "$domain" == "$CAAS_BASE_DOMAIN" ]] && found=true
+    done
+    [[ "$found" == true ]] \
+        || die "The deployed cluster-fulfillment-ig ConfigMap does not list ${CAAS_BASE_DOMAIN} in EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS; run with OSAC_INSTALL_MODE=upgrade to apply the configured DNS settings"
+    if [[ "$CAAS_DNS_CLASS" == dns.route53.dns ]]; then
+        secret_json="$(oc get secret cluster-fulfillment-ig -n "$OSAC_NAMESPACE" -o json)" \
+            || die "Could not read the cluster-fulfillment-ig Secret in ${OSAC_NAMESPACE}"
+        expected_id="$(printf '%s' "$CAAS_AWS_ACCESS_KEY_ID" | base64 -w0)"
+        expected_secret="$(printf '%s' "$CAAS_AWS_SECRET_ACCESS_KEY" | base64 -w0)"
+        deployed_id="$(jq -r '.data.AWS_ACCESS_KEY_ID // ""' <<<"$secret_json")"
+        deployed_secret="$(jq -r '.data.AWS_SECRET_ACCESS_KEY // ""' <<<"$secret_json")"
+        [[ "$deployed_id" == "$expected_id" && "$deployed_secret" == "$expected_secret" ]] \
+            || die "The deployed cluster-fulfillment-ig Secret does not match the supplied Route 53 credentials; run with OSAC_INSTALL_MODE=upgrade to apply them"
+    fi
 }
 
 # Write the run-scoped values that must not live in Git: the managed-DNS
@@ -281,6 +406,22 @@ caas_write_runtime_values() {
     ) || die "Could not write the CaaS runtime values file"
     VLAN_E2E_EXTRA_VALUES_FILE="$path"
     export VLAN_E2E_EXTRA_VALUES_FILE
+}
+
+caas_remove_credential_files() {
+    local path
+    [[ -n "${TEMP_DIR:-}" ]] || return 0
+    for path in \
+        "${TEMP_DIR}/caas-runtime-values.yaml" \
+        "${TEMP_DIR}/caas-dns-credentials.parsed" \
+        "${TEMP_DIR}/previous-helm-values.json" \
+        "${TEMP_DIR}/previous-helm-values.yaml" \
+        "${TEMP_DIR}/guest.kubeconfig" \
+        "${UPGRADE_VALUES_FILE:-}"; do
+        [[ -n "$path" && "$path" == "${TEMP_DIR}/"* ]] || continue
+        rm -f -- "$path" 2>/dev/null || true
+    done
+    rm -rf -- "${TEMP_DIR}/caas-private-cli" 2>/dev/null || true
 }
 
 # Emit one YAML single-quoted scalar. Single quotes are the only YAML quoting
@@ -356,7 +497,7 @@ caas_subnet_cr_json() {
     local subnet_id="$1"
     oc get subnets -n "$NETWORKING_NAMESPACE" \
         -l "osac.openshift.io/subnet-uuid=${subnet_id}" -o json \
-        | jq -e '(.items | length) == 1 | if . then .items[0] else empty end'
+        | jq -e 'if (.items | length) == 1 then .items[0] else empty end'
 }
 
 caas_external_ip_pool_json() {
@@ -381,12 +522,19 @@ caas_assert_cluster_version() {
 
 # --- Lab fixtures: worker type and host ------------------------------------------
 caas_ensure_worker_type() {
-    local existing output id
-    if existing="$(caas_private_cli get baremetalinstancetype "$CAAS_WORKER_INSTANCE_TYPE" -o json 2>/dev/null)"; then
-        id="$(caas_json_list <<<"$existing" | jq -r '.[0].id // empty')"
+    local types item output id
+    types="$(private_api_call 'osac.private.v1.BareMetalInstanceTypes/List' '{}')" \
+        || die "Could not list the shared bare-metal instance types"
+    item="$(jq -c --arg name "$CAAS_WORKER_INSTANCE_TYPE" \
+        '[.items[]? | select(.metadata.name == $name)] | .[0] // empty' <<<"$types")" \
+        || die "Could not parse the shared bare-metal instance types"
+    if [[ -n "$item" ]]; then
+        id="$(jq -er '.id // empty' <<<"$item")"
         [[ -n "$id" ]] || die "The existing worker instance type has no identifier"
-        caas_json_list <<<"$existing" | jq -e --arg label "$CAAS_HOST_SELECTOR_LABEL" --arg value "$CAAS_HOST_SELECTOR_VALUE" '
-          (.[0].spec.host_label_selector // .[0].spec.hostLabelSelector // {})[$label] == $value' >/dev/null \
+        jq -e --arg label "$CAAS_HOST_SELECTOR_LABEL" --arg value "$CAAS_HOST_SELECTOR_VALUE" '
+          ((.spec.hostLabelSelector // .spec.host_label_selector // {})
+            | (.matchLabels // .match_labels // .))[$label] == $value' \
+            <<<"$item" >/dev/null \
             || die "The existing worker instance type ${CAAS_WORKER_INSTANCE_TYPE} does not target the CaaS lab host; inspect the lab before running"
         info "Reusing the worker instance type ${CAAS_WORKER_INSTANCE_TYPE}."
         return 0
@@ -442,6 +590,8 @@ if not isinstance(address, ipaddress.IPv4Address) or str(address) != sys.argv[1]
 PY
 }
 
+# The probe-link addresses and route are owned by vlan-infra.sh's shared
+# fabric edge setup. The runner validates them but must never remove them.
 caas_prepare_probe_link() {
     local node_addresses client_addresses
     docker inspect "$CONTAINERLAB_NET_NODE" >/dev/null 2>&1 \
@@ -498,42 +648,78 @@ caas_route_external_ip_pool() {
     info "The upstream router routes ${CAAS_POOL_CIDR} through the fabric network node."
 }
 
-caas_probe_client_add_host() {
-    local address="$1" host="$2" current
-    caas_assert_ipv4 "$address"
-    [[ "$host" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$ ]] \
-        || die "Refusing to resolve an unexpected host name: ${host}"
-    current="$(caas_probe_client cat /etc/hosts)" \
-        || die "Could not read the upstream router hosts file"
-    # Replace only an entry this suite owns for the same name.
-    printf '%s\n' "$current" | grep -v "^[0-9a-fA-F.:]*[[:space:]]\+${host}[[:space:]]\+${CAAS_PROBE_HOSTS_MARKER}$" \
-        | caas_probe_client tee /etc/hosts >/dev/null \
-        || die "Could not rewrite the upstream router hosts file"
-    printf '%s %s %s\n' "$address" "$host" "$CAAS_PROBE_HOSTS_MARKER" \
-        | caas_probe_client tee -a /etc/hosts >/dev/null \
-        || die "Could not add ${host} to the upstream router hosts file"
+caas_probe_resolve() {
+    local host="$1" output
+    output="$(dig +short +time=3 +tries=1 A "$host" 2>/dev/null)" || return 1
+    printf '%s\n' "$output" \
+        | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $1}' \
+        | sort -u
 }
 
-caas_probe_client_remove_hosts() {
-    local current
-    docker inspect "$CONTAINERLAB_UPSTREAM_ROUTER" >/dev/null 2>&1 || return 0
-    current="$(caas_probe_client cat /etc/hosts 2>/dev/null)" || return 0
-    printf '%s\n' "$current" | grep -v "[[:space:]]${CAAS_PROBE_HOSTS_MARKER}$" \
-        | caas_probe_client tee /etc/hosts >/dev/null 2>&1 || true
+caas_wait_for_public_dns() {
+    local host="$1" expected="$2" attempt resolved="" display
+    for ((attempt = 1; attempt <= CAAS_ENDPOINT_WAIT_ATTEMPTS; attempt++)); do
+        if resolved="$(caas_probe_resolve "$host")" \
+            && [[ -n "$resolved" && "$resolved" == "$expected" ]]; then
+            info "Public DNS resolves ${host} to ${expected}."
+            return 0
+        fi
+        sleep "$CAAS_ENDPOINT_WAIT_DELAY"
+    done
+    display="${resolved//$'\n'/,}"
+    printf 'ERROR: public DNS for %s did not resolve exclusively to %s (last answer: %s)\n' \
+        "$host" "$expected" "${display:-none}" >&2
+    return 1
 }
 
-caas_probe_https() {
-    # The upstream router is an outside client. It resolves the names only
-    # through the entries this runner adds, so a response proves the published
-    # name reaches the allocated address through the fabric. Certificate name
-    # validity is part of the controller's ManagementPublicationReady gate.
-    local host="$1" port="${2:-443}" path="$3" expected="$4" body
-    body="$(caas_probe_client wget -q -T 20 -O - --no-check-certificate \
-        "https://${host}:${port}${path}" 2>/dev/null)" || return 1
-    grep -Fq "$expected" <<<"$body"
+caas_probe_https_verified() {
+    # The host is outside the tenant VLAN and reaches the allocated ExternalIP
+    # through the lab-edge router. Python performs DNS resolution through the
+    # host's real resolver and validates the certificate hostname and chain.
+    local host="$1" port="$2" path="$3" expected="$4" ca_file="$5"
+    [[ -f "$ca_file" ]] || die "The CA bundle for ${host} is missing"
+    python3 - "$host" "$port" "$path" "$expected" "$ca_file" <<'PY'
+import ssl
+import sys
+import urllib.request
+
+host, port, path, expected, ca_file = sys.argv[1:]
+context = ssl.create_default_context(cafile=ca_file)
+context.minimum_version = ssl.TLSVersion.TLSv1_2
+url = f"https://{host}:{port}{path}"
+with urllib.request.urlopen(url, context=context, timeout=20) as response:
+    body = response.read().decode("utf-8", errors="replace")
+if expected not in body:
+    raise SystemExit("unexpected response body")
+PY
+}
+
+caas_fetch_ingress_ca() {
+    # The guest ingress router certificate is signed by the cluster root CA
+    # carried in the service-network admin kubeconfig. The ingress-operator
+    # router-ca Secret is a separate self-signed helper CA and does not verify
+    # the default router certificate.
+    [[ -f "${CAAS_API_CA_FILE:-}" ]] || return 1
+    CAAS_INGRESS_CA_FILE="${TEMP_DIR}/caas-ingress-ca.pem"
+    (umask 077; cp "$CAAS_API_CA_FILE" "$CAAS_INGRESS_CA_FILE") || return 1
+    chmod 0600 "$CAAS_INGRESS_CA_FILE"
 }
 
 # --- Run-owned inputs ------------------------------------------------------------
+caas_assert_cluster_template() {
+    local templates item
+    templates="$(private_api_call 'osac.private.v1.ClusterTemplates/List' '{}')" \
+        || die "Could not list the ClusterTemplates"
+    item="$(jq -c --arg name "$CAAS_CLUSTER_TEMPLATE" \
+        '[.items[]? | select(.metadata.name == $name)] | .[0] // empty' <<<"$templates")" \
+        || die "Could not parse the ClusterTemplates"
+    [[ -n "$item" ]] \
+        || die "The CaaS lab has no ClusterTemplate ${CAAS_CLUSTER_TEMPLATE}"
+    [[ "$(jq -r '((.capabilities // {}).supports_automatic_caas_endpoints // "") | tostring | ascii_downcase' <<<"$item")" == true ]] \
+        || die "ClusterTemplate ${CAAS_CLUSTER_TEMPLATE} does not support automatic CaaS endpoints"
+    info "ClusterTemplate ${CAAS_CLUSTER_TEMPLATE} supports automatic CaaS endpoints."
+}
+
 caas_create_inputs() {
     local key_dir output
     CAAS_PULL_SECRET_NAME="${CAAS_PREFIX}-pull"
@@ -558,15 +744,20 @@ caas_create_inputs() {
     caas_journal_write || die "Could not record the tenant SSH key Secret"
 
     info "Creating the published cluster catalog item ${CAAS_CATALOG_NAME}..."
-    output="$(caas_cli create clustercatalogitem \
-        --name "$CAAS_CATALOG_NAME" \
-        --template "$CAAS_CLUSTER_TEMPLATE" \
-        --title "Agentless CaaS E2E ${CAAS_RUN_LABEL}" \
-        --description "Temporary catalog item for the AgentlessNet CaaS E2E" \
-        --published)" \
+    # Catalog items are a Cloud Provider Admin resource, so the tenant CLI
+    # cannot author one; create a shared published item through the private
+    # API, as the CaaS CI fixtures do.
+    output="$(private_api_call 'osac.private.v1.ClusterCatalogItems/Create' "$(
+        jq -cn \
+            --arg name "$CAAS_CATALOG_NAME" \
+            --arg template "$CAAS_CLUSTER_TEMPLATE" \
+            --arg title "Agentless CaaS E2E ${CAAS_RUN_LABEL}" \
+            --arg description "Temporary catalog item for the AgentlessNet CaaS E2E" \
+            '{object: {metadata: {name: $name}, title: $title, description: $description,
+                      template: {name: $template, shared: true}, published: true}}'
+    )")" \
         || die "Could not create the cluster catalog item ${CAAS_CATALOG_NAME}"
-    CAAS_CATALOG_ID="$(sed -n "s/.*'\([^']*\)'.*/\1/p" <<<"$output" | head -n 1)"
-    [[ -n "$CAAS_CATALOG_ID" ]] \
+    CAAS_CATALOG_ID="$(jq -er '.object.id' <<<"$output")" \
         || die "Could not parse the catalog item identifier from: ${output}"
     caas_journal_write || die "Could not record the cluster catalog item"
 }
@@ -584,13 +775,14 @@ caas_create_cluster() {
     local output
     CAAS_CLUSTER_NAME="${CAAS_PREFIX}-cluster"
     info "Creating one CaaS Cluster on the tenant default Subnet..."
+    # Omit the attachment: the tenant's DefaultNetworkingReady resources fill
+    # the Subnet and SecurityGroup, which is the documented defaulting path.
     output="$(caas_cli create cluster \
         --name "$CAAS_CLUSTER_NAME" \
         --catalog-item "$CAAS_CATALOG_NAME" \
         --pull-secret "$CAAS_PULL_SECRET_NAME" \
         --ssh-key "$CAAS_SSH_SECRET_NAME" \
-        --node-set "name=workers,size=1,baremetal-instance-type=${CAAS_WORKER_INSTANCE_TYPE}" \
-        --network-attachment "subnet=${CAAS_SUBNET_ID}")" \
+        --node-set "name=workers,size=1,baremetal-instance-type=${CAAS_WORKER_INSTANCE_TYPE}")" \
         || die "Could not create the CaaS Cluster ${CAAS_CLUSTER_NAME}"
     CAAS_CLUSTER_ID="$(sed -n "s/.*'\([^']*\)'.*/\1/p" <<<"$output" | head -n 1)"
     [[ "$CAAS_CLUSTER_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
@@ -632,7 +824,23 @@ caas_wait_for_cluster() {
 caas_cluster_order_json() {
     oc get clusterorders -n "$NETWORKING_NAMESPACE" \
         -l "osac.openshift.io/clusterorder-uuid=${CAAS_CLUSTER_ID}" -o json \
-        | jq -e '(.items | length) == 1 | if . then .items[0] else empty end'
+        | jq -e 'if (.items | length) == 1 then .items[0] else empty end'
+}
+
+caas_wait_for_cluster_order() {
+    local attempt co_json co_name
+    for ((attempt = 1; attempt <= CAAS_ENDPOINT_WAIT_ATTEMPTS; attempt++)); do
+        if co_json="$(caas_cluster_order_json 2>/dev/null)" \
+            && co_name="$(jq -er '.metadata.name // empty' <<<"$co_json" 2>/dev/null)"; then
+            CAAS_CO_NAME="$co_name"
+            caas_journal_write || die "Could not record the CaaS ClusterOrder name"
+            return 0
+        fi
+        sleep "$CAAS_ENDPOINT_WAIT_DELAY"
+    done
+    printf 'ERROR: timed out after %s attempts waiting for the ClusterOrder of Cluster %s\n' \
+        "$CAAS_ENDPOINT_WAIT_ATTEMPTS" "$CAAS_CLUSTER_ID" >&2
+    return 1
 }
 
 caas_condition_status() {
@@ -649,9 +857,9 @@ caas_wait_for_conditions() {
         fi
         co_name="$(jq -er '.metadata.name' <<<"$co_json")"
         CAAS_CO_NAME="$co_name"
-        if [[ "$(caas_condition_status "$co_json" Available)" == True \
+        if [[ "$(caas_condition_status "$co_json" ClusterAvailable)" == True \
             && "$(caas_condition_status "$co_json" ManagementPublicationReady)" == True \
-            && "$(caas_condition_status "$co_json" WorkerNetworkingReady)" == True \
+            && "$(caas_condition_status "$co_json" WorkersReady)" == True \
             && "$(caas_condition_status "$co_json" EndpointsReady)" == True ]]; then
             return 0
         fi
@@ -660,18 +868,22 @@ caas_wait_for_conditions() {
         fi
         sleep "$CAAS_ENDPOINT_WAIT_DELAY"
     done
-    printf 'ERROR: ClusterOrder %s did not report Available, ManagementPublicationReady, WorkerNetworkingReady, and EndpointsReady\n' \
+    printf 'ERROR: ClusterOrder %s did not report ClusterAvailable, ManagementPublicationReady, WorkersReady, and EndpointsReady\n' \
         "${CAAS_CO_NAME:-unknown}" >&2
-    jq -c '[.status.conditions[]? | {type, status, reason, message}]' <<<"$co_json" >&2 || true
+    jq -c '[.status.conditions[]? | {type, status, reason}]' <<<"$co_json" >&2 || true
     return 1
 }
 
 caas_worker_json() {
-    local crs ids id item out='[]'
-    [[ -n "$CAAS_CO_NAME" ]] || { printf '[]\n'; return 0; }
-    crs="$(oc get baremetalinstances -A \
-        -l "osac.openshift.io/cluster-order=${CAAS_CO_NAME}" -o json)" || return 1
-    mapfile -t ids < <(jq -r '.items[].metadata.labels["osac.openshift.io/baremetalinstance-uuid"] // empty' <<<"$crs")
+    local co_json="" ids=() id item out='[]'
+    if [[ -n "$CAAS_CO_NAME" ]]; then
+        if co_json="$(caas_cluster_order_json 2>/dev/null)"; then
+            mapfile -t ids < <(jq -r '.status.workers[]?.instance.id // empty' <<<"$co_json")
+        fi
+    fi
+    if [[ ${#ids[@]} -eq 0 && -n "$CAAS_WORKER_BMI_ID" ]]; then
+        ids=("$CAAS_WORKER_BMI_ID")
+    fi
     for id in "${ids[@]}"; do
         [[ -n "$id" ]] || continue
         item="$(caas_cli get baremetalinstance "$id" -o json)" || return 1
@@ -735,12 +947,20 @@ PY
     return 1
 }
 
+caas_hcp_namespace() {
+    local co_json hosted_namespace hosted_cluster_name
+    co_json="$(caas_cluster_order_json)" || return 1
+    hosted_namespace="$(jq -r '.status.clusterReference.namespace // ""' <<<"$co_json")"
+    hosted_cluster_name="$(jq -r '.status.clusterReference.hostedClusterName // ""' <<<"$co_json")"
+    [[ -n "$hosted_namespace" && -n "$hosted_cluster_name" ]] || return 1
+    printf '%s-%s\n' "$hosted_namespace" "$hosted_cluster_name"
+}
+
 caas_guest_prepare() {
-    local co_json hcp_namespace api_port local_port attempt encoded log
-    co_json="$(caas_cluster_order_json)" || die "Could not read the ClusterOrder"
-    hcp_namespace="$(jq -r '.status.clusterReference.namespace // ""' <<<"$co_json")"
-    [[ -n "$hcp_namespace" ]] \
+    local hcp_namespace api_port local_port attempt encoded log ca_data
+    hcp_namespace="$(caas_hcp_namespace)" \
         || die "ClusterOrder ${CAAS_CO_NAME} has no hosted control plane namespace yet"
+    CAAS_HCP_NAMESPACE="$hcp_namespace"
     api_port="$(oc get service kube-apiserver -n "$hcp_namespace" \
         -o jsonpath='{.spec.ports[0].port}')" \
         || die "Could not read the hosted kube-apiserver Service port"
@@ -752,11 +972,18 @@ caas_guest_prepare() {
     (umask 077; base64 -d <<<"$encoded" >"$CAAS_GUEST_KUBECONFIG") \
         || die "Could not write the guest kubeconfig"
     chmod 0600 "$CAAS_GUEST_KUBECONFIG"
+    ca_data="$(oc --kubeconfig "$CAAS_GUEST_KUBECONFIG" config view --raw \
+        -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')" \
+        || die "Could not read the guest API certificate authority"
+    [[ -n "$ca_data" ]] || die "The guest kubeconfig has no certificate authority data"
+    CAAS_API_CA_FILE="${TEMP_DIR}/caas-api-ca.pem"
+    (umask 077; base64 -d <<<"$ca_data" >"$CAAS_API_CA_FILE") \
+        || die "Could not write the guest API certificate authority"
+    chmod 0600 "$CAAS_API_CA_FILE"
 
     # The in-hub admin kubeconfig points at the hosted kube-apiserver Service.
-    # The host reaches it through a port-forward; its certificate does not name
-    # 127.0.0.1, so this in-cluster client skips verification. Public
-    # certificate names are proven by the controller's publication gate.
+    # The host reaches it through a port-forward and verifies the Service FQDN
+    # certificate with the guest API CA.
     local_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" \
         || die "Could not select a local port for the guest API"
     log="${TEMP_DIR}/guest-api-port-forward.log"
@@ -781,7 +1008,9 @@ caas_guest_prepare() {
 
 caas_guest() {
     oc --kubeconfig "$CAAS_GUEST_KUBECONFIG" --server "$CAAS_GUEST_SERVER" \
-        --insecure-skip-tls-verify=true "$@"
+        --certificate-authority "$CAAS_API_CA_FILE" \
+        --insecure-skip-tls-verify=false \
+        --tls-server-name "kube-apiserver.${CAAS_HCP_NAMESPACE}.svc" "$@"
 }
 
 caas_guest_stop() {
@@ -823,8 +1052,39 @@ caas_automatic_external_ip() {
           | if length != 1 then error("expected exactly one automatic ExternalIP") else .[0] end'
 }
 
+caas_capture_dns_identities() {
+    local co_json api_url api_host api_dns_name ingress_dns_name ingress_base api_prefix api_base
+    co_json="$(caas_cluster_order_json 2>/dev/null)" || return 0
+    [[ -n "$co_json" ]] || return 0
+    api_url="$(jq -r '.status.apiURL // ""' <<<"$co_json")"
+    if [[ -n "$api_url" ]]; then
+        api_host="${api_url#https://}"
+        api_host="${api_host%%/*}"
+        api_host="${api_host%%:*}"
+        if [[ -n "$api_host" ]]; then
+            CAAS_API_HOST="$api_host"
+        fi
+    fi
+    api_dns_name="$(jq -r '.status.apiDNSHostedClusterName // ""' <<<"$co_json")"
+    ingress_dns_name="$(jq -r '.status.ingressDNSHostedClusterName // ""' <<<"$co_json")"
+    ingress_base="$(jq -r '.status.ingressDNSBaseDomain // ""' <<<"$co_json")"
+    if [[ -n "$api_dns_name" && -n "$CAAS_API_HOST" ]]; then
+        api_prefix="api.${api_dns_name}."
+        if [[ "$CAAS_API_HOST" == "${api_prefix}"* ]]; then
+            api_base="${CAAS_API_HOST#"$api_prefix"}"
+            if [[ -n "$api_base" ]]; then
+                CAAS_API_INT_HOST="api-int.${api_dns_name}.${api_base}"
+            fi
+        fi
+    fi
+    if [[ -n "$ingress_dns_name" && -n "$ingress_base" ]]; then
+        CAAS_INGRESS_WILDCARD="*.apps.${ingress_dns_name}.${ingress_base}"
+    fi
+}
+
 caas_assert_endpoints() {
     local co_json api_json ingress_json api_ip ingress_ip api_url api_endpoint
+    local api_dns_name ingress_dns_name ingress_base api_prefix api_base
     co_json="$(caas_cluster_order_json)" || die "Could not read the ClusterOrder"
     api_endpoint="$(jq -r '.status.apiEndpoint // ""' <<<"$co_json")"
     api_url="$(jq -r '.status.apiURL // ""' <<<"$co_json")"
@@ -841,20 +1101,43 @@ caas_assert_endpoints() {
     [[ "$api_ip" != "$ingress_ip" ]] \
         || die "The API and ingress endpoints received the same ExternalIP address"
     CAAS_API_HOST="$(sed -nE 's#^https?://([^/:]+).*#\1#p' <<<"$api_url")"
-    CAAS_API_PORT="$(sed -nE 's/.*:([0-9]+)$/\1/p' <<<"$api_endpoint")"
+    CAAS_API_PORT="$(sed -nE 's#^https?://[^/:]+:([0-9]+).*#\1#p' <<<"$api_url")"
+    [[ -n "$CAAS_API_PORT" ]] \
+        || CAAS_API_PORT="$(sed -nE 's/.*:([0-9]+)$/\1/p' <<<"$api_endpoint")"
+    CAAS_API_IP="$api_ip"
     CAAS_INGRESS_IP="$ingress_ip"
-    [[ -n "$CAAS_API_HOST" && -n "$CAAS_API_PORT" ]] \
+    [[ -n "$CAAS_API_HOST" && "$CAAS_API_PORT" =~ ^[0-9]+$ ]] \
         || die "Could not derive the published API host and port from ${api_endpoint} / ${api_url}"
     [[ "$CAAS_API_HOST" == *".${CAAS_BASE_DOMAIN}" ]] \
         || die "The published API host ${CAAS_API_HOST} is outside ${CAAS_BASE_DOMAIN}"
+    api_dns_name="$(jq -r '.status.apiDNSHostedClusterName // ""' <<<"$co_json")"
+    ingress_dns_name="$(jq -r '.status.ingressDNSHostedClusterName // ""' <<<"$co_json")"
+    ingress_base="$(jq -r '.status.ingressDNSBaseDomain // ""' <<<"$co_json")"
+    [[ -n "$api_dns_name" && -n "$ingress_dns_name" && -n "$ingress_base" ]] \
+        || die "ClusterOrder ${CAAS_CO_NAME} has no recorded DNS publication identities"
+    api_prefix="api.${api_dns_name}."
+    [[ "$CAAS_API_HOST" == "${api_prefix}"* ]] \
+        || die "The published API host ${CAAS_API_HOST} does not use the recorded HostedCluster name ${api_dns_name}"
+    api_base="${CAAS_API_HOST#"$api_prefix"}"
+    [[ -n "$api_base" ]] \
+        || die "Could not derive the API DNS base domain from ${CAAS_API_HOST}"
+    api_base="${api_base%.}"
+    ingress_base="${ingress_base%.}"
+    [[ "$ingress_base" == "$api_base" ]] \
+        || die "The recorded ingress base domain ${ingress_base} does not match the API base domain ${api_base}"
+    CAAS_API_INT_HOST="api-int.${api_dns_name}.${api_base}"
+    CAAS_INGRESS_WILDCARD="*.apps.${ingress_dns_name}.${ingress_base}"
     caas_journal_write || die "Could not record the published endpoints"
-    info "Published API ${CAAS_API_HOST}:${CAAS_API_PORT} ($api_ip) and ingress ${ingress_ip}."
+    info "Published API ${CAAS_API_HOST}:${CAAS_API_PORT} ($api_ip), api-int ${CAAS_API_INT_HOST}, and ingress ${ingress_ip}."
 }
 
 caas_create_guest_route() {
     local token app
     CAAS_GUEST_NAMESPACE="${CAAS_PREFIX}-app"
-    app="${CAAS_PREFIX}-web"
+    # OpenShift derives the default Route host as <route>-<namespace>.<domain>.
+    # Keep the resource name short so a maximum-length run label still leaves
+    # the first DNS label within the RFC 1123 63-character limit.
+    app="web"
     token="osac-caas-e2e-${CAAS_RUN_LABEL}-$(date -u +%s)"
     caas_guest get namespace "$CAAS_GUEST_NAMESPACE" >/dev/null 2>&1 \
         || caas_guest create namespace "$CAAS_GUEST_NAMESPACE" >/dev/null \
@@ -940,36 +1223,44 @@ EOF
 }
 
 caas_assert_external_paths() {
-    local attempt api_ok=false ingress_ok=false token
+    local attempt api_ok=false ingress_ok=false token route_suffix tls_error=""
     token="$(<"${TEMP_DIR}/caas-route-token")"
-    caas_probe_client_add_host "$(
-        jq -r 'select(.metadata.labels["osac.openshift.io/auto-created-endpoint"] == "api") | .status.address' \
-            <<<"$(caas_automatic_external_ip api)"
-    )" "$CAAS_API_HOST"
-    caas_probe_client_add_host "$CAAS_INGRESS_IP" "$CAAS_ROUTE_HOST"
-    info "Probing the published API and guest Route from the external client..."
+    [[ -n "${CAAS_INGRESS_WILDCARD:-}" ]] || die "The ingress DNS wildcard owner was not recorded"
+    route_suffix="${CAAS_INGRESS_WILDCARD#\*.}"
+    [[ -n "$route_suffix" && "$CAAS_ROUTE_HOST" == *"$route_suffix" ]] \
+        || die "The admitted Route host ${CAAS_ROUTE_HOST} is outside the recorded ingress DNS domain ${route_suffix}"
+    [[ -f "${CAAS_API_CA_FILE:-}" && -f "${CAAS_INGRESS_CA_FILE:-}" ]] \
+        || die "The endpoint CA bundles were not prepared"
+    caas_wait_for_public_dns "$CAAS_API_HOST" "$CAAS_API_IP" \
+        || die "The API name is not published in public DNS"
+    caas_wait_for_public_dns "$CAAS_API_INT_HOST" "$CAAS_API_IP" \
+        || die "The internal API name is not published in public DNS"
+    caas_wait_for_public_dns "$CAAS_ROUTE_HOST" "$CAAS_INGRESS_IP" \
+        || die "The guest Route name is not published in public DNS"
+    info "Probing the published API and guest Route through real DNS and CA-verified TLS..."
     for ((attempt = 1; attempt <= CAAS_ENDPOINT_WAIT_ATTEMPTS; attempt++)); do
         if [[ "$api_ok" == false ]] \
-            && caas_probe_https "$CAAS_API_HOST" "$CAAS_API_PORT" "/readyz" "ok"; then
+            && caas_probe_https_verified "$CAAS_API_HOST" "$CAAS_API_PORT" "/readyz" "ok" "$CAAS_API_CA_FILE"; then
             api_ok=true
         fi
         if [[ "$ingress_ok" == false ]] \
-            && caas_probe_https "$CAAS_ROUTE_HOST" 443 "/" "$token"; then
+            && caas_probe_https_verified "$CAAS_ROUTE_HOST" 443 "/" "$token" "$CAAS_INGRESS_CA_FILE"; then
             ingress_ok=true
         fi
         if [[ "$api_ok" == true && "$ingress_ok" == true ]]; then
-            info "The published API and the guest Route answer through their ExternalIPs."
+            info "The published API and the guest Route answer through their ExternalIPs with valid certificates."
             return 0
         fi
         sleep "$CAAS_ENDPOINT_WAIT_DELAY"
     done
     printf 'ERROR: external endpoint check failed (api=%s ingress=%s)\n' "$api_ok" "$ingress_ok" >&2
+    [[ -z "$tls_error" ]] || printf 'ERROR: %s\n' "$tls_error" >&2
     return 1
 }
 
 # --- Deletion and cleanup --------------------------------------------------------
 caas_delete_cluster() {
-    local objects name tenant
+    local objects name tenant co_json
     [[ -n "$CAAS_CLUSTER_ID" ]] || return 0
     if ! objects="$(caas_cluster_json)"; then
         printf 'ERROR: could not read Cluster %s\n' "$CAAS_CLUSTER_ID" >&2
@@ -991,6 +1282,13 @@ caas_delete_cluster() {
         return 1
     }
     info "Deleting Cluster ${CAAS_CLUSTER_ID} (${name}) through Fulfillment..."
+    caas_capture_dns_identities
+    if [[ -z "$CAAS_WORKER_BMI_ID" ]] \
+        && co_json="$(caas_cluster_order_json 2>/dev/null)"; then
+        CAAS_WORKER_BMI_ID="$(jq -r \
+            '[.status.workers[]?.instance.id // empty][0] // ""' <<<"$co_json")"
+    fi
+    caas_journal_write || true
     caas_cli delete cluster "$CAAS_CLUSTER_ID" >/dev/null || {
         printf 'ERROR: could not delete Cluster %s\n' "$CAAS_CLUSTER_ID" >&2
         return 1
@@ -999,7 +1297,7 @@ caas_delete_cluster() {
 }
 
 caas_wait_for_cluster_removal() {
-    local attempt objects co_count bmi_count infra_count infra_env
+    local attempt objects co_count bmi_count infra_count infra_env endpoint_count
     infra_env="${CAAS_CO_NAME:+${CAAS_CO_NAME}-infraenv}"
     for ((attempt = 1; attempt <= CAAS_REMOVAL_WAIT_ATTEMPTS; attempt++)); do
         if ! objects="$(caas_cluster_json)"; then
@@ -1012,8 +1310,10 @@ caas_wait_for_cluster_removal() {
                 -l "osac.openshift.io/clusterorder-uuid=${CAAS_CLUSTER_ID}" -o json \
                 | jq -r '.items | length')" || return 1
             bmi_count=0
-            if [[ -n "$CAAS_CO_NAME" ]]; then
-                bmi_count="$(caas_worker_json | jq -r 'length')" || return 1
+            if [[ -n "$CAAS_WORKER_BMI_ID" ]]; then
+                bmi_count="$(oc get baremetalinstances -A \
+                    -l "osac.openshift.io/baremetalinstance-uuid=${CAAS_WORKER_BMI_ID}" \
+                    -o json | jq -r '.items | length')" || return 1
             fi
             infra_count=0
             if [[ -n "$infra_env" ]] \
@@ -1021,14 +1321,101 @@ caas_wait_for_cluster_removal() {
                     -n "$NETWORKING_NAMESPACE" >/dev/null 2>&1; then
                 infra_count=1
             fi
-            if [[ "$co_count" == 0 && "$bmi_count" == 0 && "$infra_count" == 0 ]]; then
+            endpoint_count="$(oc get externalips,externalipattachments -n "$NETWORKING_NAMESPACE" \
+                -l "osac.openshift.io/auto-created=true,osac.openshift.io/auto-created-for=${CAAS_CLUSTER_ID}" \
+                -o json 2>/dev/null | jq -r '.items | length')" || return 1
+            if [[ "$co_count" == 0 && "$bmi_count" == 0 \
+                && "$infra_count" == 0 && "$endpoint_count" == 0 ]]; then
                 return 0
             fi
         fi
         sleep "$CAAS_REMOVAL_WAIT_DELAY"
     done
-    printf 'ERROR: Cluster %s did not finish deleting with its ClusterOrder, worker, and InfraEnv\n' \
+    printf 'ERROR: Cluster %s did not finish deleting with its ClusterOrder, worker, InfraEnv, and endpoints\n' \
         "$CAAS_CLUSTER_ID" >&2
+    return 1
+}
+
+caas_authoritative_dns_absent() {
+    local ns="$1" owner="$2" response status flags answer
+    response="$(dig +norecurse +time=3 +tries=1 "@${ns}" "$owner" A 2>/dev/null)" || return 1
+    status="$(awk '/^;; ->>HEADER<</ {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "status:") {
+          value = $(i + 1)
+          gsub(/[,;]/, "", value)
+          print value
+          exit
+        }
+        if ($i ~ /^status:/) {
+          value = $i
+          sub(/^status:/, "", value)
+          gsub(/[,;]/, "", value)
+          print value
+          exit
+        }
+      }
+    }' <<<"$response")"
+    flags="$(awk '/^;; flags:/ { print; exit }' <<<"$response")"
+    answer="$(awk '
+      /^;; ANSWER SECTION:/ { in_answer = 1; next }
+      in_answer && /^$/ { exit }
+      in_answer && $1 !~ /^;/ { count++ }
+      END { print count + 0 }
+    ' <<<"$response")"
+    [[ -n "$status" ]] || return 1
+    [[ "$flags" =~ (^|[[:space:]])aa(;|[[:space:]]) ]] || return 1
+    [[ "$answer" == 0 ]] || return 1
+    [[ "$status" == NXDOMAIN || "$status" == NOERROR ]] || return 1
+    return 0
+}
+
+caas_assert_dns_withdrawn() {
+    local attempt zone nameservers_raw ns owner absent all_absent
+    local -a nameservers=()
+    local -a owners=()
+    command -v dig >/dev/null 2>&1 || {
+        printf 'ERROR: dig is required to verify authoritative DNS withdrawal\n' >&2
+        return 1
+    }
+    zone="${CAAS_DNS_ZONE:-}"
+    for owner in "${CAAS_API_HOST:-}" "${CAAS_API_INT_HOST:-}" "${CAAS_INGRESS_WILDCARD:-}"; do
+        if [[ -n "$owner" ]]; then
+            owners+=("$owner")
+        fi
+    done
+    [[ ${#owners[@]} -gt 0 ]] || return 0
+    [[ -n "$zone" ]] || {
+        printf 'ERROR: cannot verify DNS withdrawal: the run record has no DNS zone\n' >&2
+        return 1
+    }
+    for ((attempt = 1; attempt <= CAAS_ENDPOINT_WAIT_ATTEMPTS; attempt++)); do
+        nameservers=()
+        nameservers_raw="$(dig +short +time=3 +tries=1 NS "$zone" 2>/dev/null | sed 's/\.$//' | sort -u)" || true
+        if [[ -z "$nameservers_raw" ]]; then
+            sleep "$CAAS_ENDPOINT_WAIT_DELAY"
+            continue
+        fi
+        mapfile -t nameservers <<<"$nameservers_raw"
+        all_absent=true
+        for owner in "${owners[@]}"; do
+            absent=true
+            for ns in "${nameservers[@]}"; do
+                [[ -n "$ns" ]] || continue
+                if ! caas_authoritative_dns_absent "$ns" "$owner"; then
+                    absent=false
+                    all_absent=false
+                    break
+                fi
+            done
+            [[ "$absent" == true ]] || break
+        done
+        if [[ "$all_absent" == true && ${#nameservers[@]} -gt 0 ]]; then
+            return 0
+        fi
+        sleep "$CAAS_ENDPOINT_WAIT_DELAY"
+    done
+    printf 'ERROR: published DNS records still resolve or their removal could not be verified on the authoritative nameservers for %s\n' "$zone" >&2
     return 1
 }
 
@@ -1048,18 +1435,23 @@ caas_assert_capacity_restored() {
 }
 
 caas_assert_host_released() {
-    local attempt name state
+    local attempt name host_json
     [[ -n "$CAAS_POOL_ID" ]] || return 0
     name="$(jq -r '.hosts[0].name // ""' "$(bmaas_host_state_file)" 2>/dev/null || true)"
     [[ -n "$name" ]] || return 0
     for ((attempt = 1; attempt <= CAAS_REMOVAL_WAIT_ATTEMPTS; attempt++)); do
-        if state="$(oc get baremetalhost "$name" -n "${OSAC_BMH_NAMESPACE:-host-inventory}" \
-            -o jsonpath='{.status.provisioning.state}' 2>/dev/null)"; then
-            [[ "$state" == available ]] && return 0
+        if host_json="$(oc get baremetalhost "$name" -n "${OSAC_BMH_NAMESPACE:-host-inventory}" \
+            -o json 2>/dev/null)" \
+            && jq -e '
+              .status.provisioning.state == "available"
+              and .status.poweredOn == false
+              and ((.spec.consumerRef // null) == null)
+            ' <<<"$host_json" >/dev/null; then
+            return 0
         fi
         sleep "$CAAS_REMOVAL_WAIT_DELAY"
     done
-    printf 'ERROR: the prepared BareMetalHost %s was not released back to available\n' "$name" >&2
+    printf 'ERROR: the prepared BareMetalHost %s was not released back to available and powered off\n' "$name" >&2
     return 1
 }
 
@@ -1083,37 +1475,32 @@ caas_delete_run_input() {
     return 1
 }
 
+caas_delete_catalog_item() {
+    local error_file response
+    [[ -n "${CAAS_CATALOG_ID:-}" ]] || return 0
+    [[ "$CAAS_CATALOG_NAME" == "${CAAS_PREFIX_BASE}-"* ]] || {
+        printf 'ERROR: refusing to delete catalog item %s outside the run prefix\n' \
+            "$CAAS_CATALOG_NAME" >&2
+        return 1
+    }
+    info "Deleting the run-owned catalog item ${CAAS_CATALOG_NAME}..."
+    error_file="${TEMP_DIR}/delete-catalog-${CAAS_CATALOG_NAME}.err"
+    if response="$(private_api_call 'osac.private.v1.ClusterCatalogItems/Delete' \
+        "$(jq -cn --arg id "$CAAS_CATALOG_ID" '{id: $id}')" 2>"$error_file")"; then
+        return 0
+    fi
+    if grep -Eqi 'not[ -]?found|NotFound' "$error_file"; then
+        return 0
+    fi
+    cat "$error_file" >&2
+    printf 'ERROR: could not delete catalog item %s\n' "$CAAS_CATALOG_ID" >&2
+    return 1
+}
+
 caas_delete_guest_namespace() {
     [[ -n "$CAAS_GUEST_NAMESPACE" ]] || return 0
     [[ -f "${CAAS_GUEST_KUBECONFIG:-}" ]] || return 0
     caas_guest delete namespace "$CAAS_GUEST_NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1 || true
-}
-
-caas_restore_probe_link() {
-    local current
-    caas_probe_client_remove_hosts
-    if docker inspect "$CONTAINERLAB_UPSTREAM_ROUTER" >/dev/null 2>&1; then
-        current="$(caas_probe_client ip route show 2>/dev/null || true)"
-        if awk -v destination="$CAAS_POOL_CIDR" -v gateway="$CAAS_PROBE_NODE_ADDRESS" \
-            '$1 == destination && $3 == gateway { found = 1 } END { exit !found }' <<<"$current"; then
-            caas_probe_client ip route del "$CAAS_POOL_CIDR" \
-                via "$CAAS_PROBE_NODE_ADDRESS" dev "$CAAS_PROBE_CLIENT_INTERFACE" >/dev/null 2>&1 || true
-        fi
-        if [[ "$(caas_probe_client ip -o -4 addr show dev "$CAAS_PROBE_CLIENT_INTERFACE" 2>/dev/null \
-            | awk '{print $4}')" == "${CAAS_PROBE_CLIENT_ADDRESS}/${CAAS_PROBE_LINK_CIDR_SUFFIX}" ]]; then
-            caas_probe_client ip address del \
-                "${CAAS_PROBE_CLIENT_ADDRESS}/${CAAS_PROBE_LINK_CIDR_SUFFIX}" \
-                dev "$CAAS_PROBE_CLIENT_INTERFACE" >/dev/null 2>&1 || true
-        fi
-    fi
-    if docker inspect "$CONTAINERLAB_NET_NODE" >/dev/null 2>&1; then
-        if [[ "$(caas_probe_node ip -o -4 addr show dev "$CAAS_PROBE_UPLINK_INTERFACE" 2>/dev/null \
-            | awk '{print $4}')" == "${CAAS_PROBE_NODE_ADDRESS}/${CAAS_PROBE_LINK_CIDR_SUFFIX}" ]]; then
-            caas_probe_node ip address del \
-                "${CAAS_PROBE_NODE_ADDRESS}/${CAAS_PROBE_LINK_CIDR_SUFFIX}" \
-                dev "$CAAS_PROBE_UPLINK_INTERFACE" >/dev/null 2>&1 || true
-        fi
-    fi
 }
 
 caas_cleanup_resources() {
@@ -1130,6 +1517,10 @@ caas_cleanup_resources() {
         CAAS_CLEANUP_ERRORS+=("the prepared BareMetalHost was not released")
         failed=true
     fi
+    if [[ "$failed" == false ]] && ! caas_assert_dns_withdrawn; then
+        CAAS_CLEANUP_ERRORS+=("published DNS records remain after deletion")
+        failed=true
+    fi
     if [[ "$failed" == false ]] && ! caas_assert_capacity_restored; then
         CAAS_CLEANUP_ERRORS+=("the ExternalIPPool capacity was not restored")
         failed=true
@@ -1142,7 +1533,7 @@ caas_cleanup_resources() {
 
     # The remaining inputs are independent, so try every one of them and
     # report all leftovers instead of stopping at the first failure.
-    caas_delete_run_input clustercatalogitem "${CAAS_CATALOG_NAME:-}" || {
+    caas_delete_catalog_item || {
         CAAS_CLEANUP_ERRORS+=("catalog item ${CAAS_CATALOG_NAME:-unknown} remains")
         failed=true
     }
@@ -1165,36 +1556,88 @@ caas_cleanup_resources() {
 }
 
 caas_write_evidence() {
-    local status="$1" evidence_dir cluster_json co_json worker_json
+    local status="$1" evidence_dir cluster_summary='[]' co_summary='{}' worker_summary='[]'
+    local raw
     [[ -n "${VLAN_E2E_RUN_DIR:-}" && -d "$VLAN_E2E_RUN_DIR" ]] || return 0
     evidence_dir="${VLAN_E2E_RUN_DIR}"
-    cluster_json='[]'
-    if [[ -n "${CAAS_CLUSTER_ID:-}" ]]; then
-        cluster_json="$(caas_cluster_json 2>/dev/null || printf '[]')"
+    if [[ -n "${CAAS_CLUSTER_ID:-}" ]] && raw="$(caas_cluster_json 2>/dev/null)"; then
+        cluster_summary="$(jq -c '[.[] | {
+          id: .id,
+          name: .metadata.name,
+          tenant: .metadata.tenant,
+          state: .status.state,
+          api_url: .status.api_url,
+          console_url: .status.console_url,
+          conditions: [.status.conditions[]? | {type, status, reason}]
+        }]' <<<"$raw" 2>/dev/null || printf '[]')"
     fi
-    co_json='{}'
-    if [[ -n "${CAAS_CLUSTER_ID:-}" ]]; then
-        co_json="$(caas_cluster_order_json 2>/dev/null || printf '{}')"
+    if [[ -n "${CAAS_CLUSTER_ID:-}" ]] && raw="$(caas_cluster_order_json 2>/dev/null)"; then
+        co_summary="$(jq -c '{
+          name: .metadata.name,
+          phase: .status.phase,
+          conditions: [.status.conditions[]? | {type, status, reason}],
+          api_endpoint: .status.apiEndpoint,
+          api_url: .status.apiURL,
+          ingress_endpoint: .status.ingressEndpoint,
+          cluster_reference: ((.status.clusterReference // {}) | {
+            namespace: .namespace, hostedClusterName: .hostedClusterName
+          }),
+          workers: [.status.workers[]? | {
+            name: .name,
+            node_set: .nodeSet,
+            kind: .kind,
+            phase: .phase,
+            instance_id: .instance.id,
+            agent: .agent.name
+          }]
+        }' <<<"$raw" 2>/dev/null || printf '{}')"
     fi
-    worker_json='[]'
-    if [[ -n "${CAAS_CO_NAME:-}" ]]; then
-        worker_json="$(caas_worker_json 2>/dev/null || printf '[]')"
+    if [[ -n "${CAAS_CO_NAME:-}" ]] && raw="$(caas_worker_json 2>/dev/null)"; then
+        worker_summary="$(jq -c '[.[] | {
+          id: .id,
+          name: .metadata.name,
+          tenant: .metadata.tenant,
+          state: .status.state,
+          network_attachments: [.status.network_attachment_statuses[]? | {
+            interface: .interface,
+            subnet_ref: .subnet_ref,
+            ip_address: .ip_address,
+            primary: .primary
+          }]
+        }]' <<<"$raw" 2>/dev/null || printf '[]')"
     fi
     jq -n \
         --arg status "$status" \
         --arg tenant "$OSAC_TENANT" \
+        --arg namespace "$OSAC_NAMESPACE" \
         --arg source_sha "${IMAGE_SOURCE_COMMIT:-}" \
         --arg aap_revision "${AAP_PROJECT_EXPECTED_REVISION:-}" \
         --arg subnet_id "${CAAS_SUBNET_ID:-}" \
         --arg subnet_cidr "${CAAS_SUBNET_CIDR:-}" \
         --arg pool_cidr "${CAAS_POOL_CIDR:-}" \
-        --argjson cluster "$cluster_json" \
-        --argjson cluster_order "$co_json" \
-        --argjson workers "$worker_json" \
-        '{status:$status, runner:"vlan-e2e-caas.sh", tenant:$tenant,
+        --arg dns_zone "${CAAS_DNS_ZONE:-}" \
+        --arg api_host "${CAAS_API_HOST:-}" \
+        --arg api_int_host "${CAAS_API_INT_HOST:-}" \
+        --arg api_port "${CAAS_API_PORT:-}" \
+        --arg api_ip "${CAAS_API_IP:-}" \
+        --arg ingress_ip "${CAAS_INGRESS_IP:-}" \
+        --arg ingress_wildcard "${CAAS_INGRESS_WILDCARD:-}" \
+        --arg route_host "${CAAS_ROUTE_HOST:-}" \
+        --arg worker_bmi_id "${CAAS_WORKER_BMI_ID:-}" \
+        --arg worker_ip "${CAAS_WORKER_IP:-}" \
+        --argjson cleaned "${CAAS_CLEANED:-false}" \
+        --argjson cluster "$cluster_summary" \
+        --argjson cluster_order "$co_summary" \
+        --argjson workers "$worker_summary" \
+        '{status:$status, runner:"vlan-e2e-caas.sh", tenant:$tenant, namespace:$namespace,
           source_sha:$source_sha, aap_project_revision:$aap_revision,
           subnet:{id:$subnet_id,cidr:$subnet_cidr}, external_ip_pool_cidr:$pool_cidr,
-          cluster:$cluster, cluster_order:$cluster_order, workers:$workers}' \
+          dns:{zone:$dns_zone},
+          endpoints:{api_host:$api_host, api_int_host:$api_int_host, api_port:$api_port,
+            api_ip:$api_ip, ingress_ip:$ingress_ip, ingress_wildcard:$ingress_wildcard,
+            route_host:$route_host},
+          worker:{bmi_id:$worker_bmi_id, ip_address:$worker_ip},
+          cleaned:$cleaned, cluster:$cluster, cluster_order:$cluster_order, workers:$workers}' \
         >"${evidence_dir}/caas.json" \
         && chmod 0600 "${evidence_dir}/caas.json"
 }
@@ -1213,13 +1656,16 @@ run_caas_suite() {
     for variable in CAAS_SUBNET_ID CAAS_SUBNET_NAME CAAS_SUBNET_CIDR CAAS_PULL_SECRET_NAME \
         CAAS_SSH_SECRET_NAME CAAS_CATALOG_ID CAAS_CATALOG_NAME CAAS_CLUSTER_ID \
         CAAS_CLUSTER_NAME CAAS_CO_NAME CAAS_GUEST_NAMESPACE CAAS_WORKER_BMI_ID \
-        CAAS_WORKER_IP CAAS_API_HOST CAAS_API_PORT CAAS_INGRESS_IP CAAS_ROUTE_HOST \
-        CAAS_POOL_ID CAAS_POOL_CIDR; do
+        CAAS_WORKER_IP CAAS_API_HOST CAAS_API_INT_HOST CAAS_API_PORT CAAS_API_IP \
+        CAAS_INGRESS_IP CAAS_INGRESS_WILDCARD CAAS_ROUTE_HOST \
+        CAAS_POOL_ID CAAS_POOL_CIDR CAAS_HCP_NAMESPACE; do
         printf -v "$variable" '%s' ""
     done
 
     caas_assert_lab_ready
+    caas_assert_dns_configuration
     caas_assert_cluster_version
+    caas_assert_cluster_template
     caas_private_cli_login
     caas_ensure_worker_type
     caas_pin_prepared_host
@@ -1228,13 +1674,15 @@ run_caas_suite() {
     caas_route_external_ip_pool
 
     caas_create_cluster
+    caas_wait_for_cluster_order \
+        || die "The ClusterOrder for Cluster ${CAAS_CLUSTER_ID} did not appear"
     if ! caas_wait_for_cluster; then
         caas_write_evidence "cluster-not-ready" || true
         PRESERVE_E2E_RECOVERY_ARTIFACTS=true
         die "Cluster ${CAAS_CLUSTER_ID} did not reach READY; run --cleanup after reviewing the evidence"
     fi
     caas_wait_for_conditions \
-        || die "Cluster ${CAAS_CLUSTER_ID} did not publish its endpoints"
+        || die "Cluster ${CAAS_CLUSTER_ID} did not report its endpoint and worker conditions"
     caas_wait_for_worker_ip \
         || die "The CaaS worker did not obtain a fabric address inside ${CAAS_SUBNET_CIDR}"
     caas_guest_prepare
@@ -1242,6 +1690,8 @@ run_caas_suite() {
         || die "The CaaS worker did not join the guest cluster"
     caas_assert_endpoints
     caas_create_guest_route
+    caas_fetch_ingress_ca \
+        || die "Could not read the guest ingress certificate authority"
     caas_assert_external_paths \
         || die "The published CaaS endpoints are not reachable from the external client"
 
@@ -1253,7 +1703,6 @@ run_caas_suite() {
         PRESERVE_E2E_RECOVERY_ARTIFACTS=true
         die "CaaS teardown did not complete; test-owned resources were preserved for --cleanup"
     fi
-    caas_restore_probe_link
     caas_write_evidence "cleaned" || true
     info "CaaS-on-AgentlessNet E2E passed: one Cluster with one fabric worker (${worker_ip}) reached READY, the published API and a guest Route answered through the automatic ExternalIPs from an outside client, and the Cluster deleted with its worker, endpoints, and pool capacity released."
 }
@@ -1277,7 +1726,6 @@ run_caas_cleanup() {
     [[ "$CAAS_PREFIX" == "${CAAS_PREFIX_BASE}-"* ]] \
         || die "Refusing cleanup: journal prefix ${CAAS_PREFIX} is outside the CaaS test scope"
     info "Cleaning the CaaS resources recorded in ${journal}..."
-    caas_restore_probe_link
     caas_cleanup_resources \
         || die "CaaS cleanup could not remove all test-owned resources"
     info "CaaS cleanup completed; the reusable host, tenant default networking, pool, and lab infrastructure were retained."
@@ -1293,28 +1741,31 @@ if [[ "$#" -gt 0 && "$1" == --help || "$#" -eq 1 && "$1" == -h ]]; then
 Usage: bash ./vlan-e2e-caas.sh [--cleanup]
 
 Run the real CaaS-on-AgentlessNet E2E against the local shared VLAN lab. The
-shared infrastructure step prepares or reuses OSAC with the caas-ci profile
-plus the AgentlessNet CaaS overlay, one fabric-wired virtual BareMetalHost, the
-Containerlab fabric, and the installation tenant with its default networking.
-This runner creates one Cluster with one bare-metal worker, lets CaaS create
-the worker BareMetalInstance, and verifies that the worker joins from an
-address inside the tenant Subnet's physical DHCP range. It then verifies that
-the published API name and a run-owned guest Route answer through the automatic
-API and ingress ExternalIPs from the Containerlab upstream router, which is
-outside the tenant VLAN. It deletes the Cluster through Fulfillment and checks
-natural teardown, DNS withdrawal, pool capacity, and host release. It never
-creates a VirtualNetwork, Subnet, SecurityGroup, ExternalIP, or NATGateway, and
-it deletes only its run-owned Cluster, catalog item, and Secrets.
+shared infrastructure step prepares or reuses OSAC with the shared
+agentless-lab profile, one fabric-wired virtual BareMetalHost, the Containerlab
+fabric, and the installation tenant with its default networking. This runner
+creates one Cluster with one bare-metal worker, lets CaaS create the worker
+BareMetalInstance, and verifies that the worker joins from an address inside the
+tenant Subnet's physical DHCP range. It then verifies that the published API
+name and a run-owned guest Route answer through the automatic API and ingress
+ExternalIPs using real public DNS and CA-verified TLS. It deletes the Cluster
+through Fulfillment and checks natural teardown, authoritative DNS withdrawal,
+pool capacity, and host release. It never creates a VirtualNetwork, Subnet,
+SecurityGroup, ExternalIP, or NATGateway, and it deletes only its run-owned
+Cluster, catalog item, and Secrets.
 
 Required environment:
-  CAAS_DNS_ZONE                  Managed DNS zone that serves the published names
-  CAAS_BASE_DOMAIN               Hosted-cluster base domain inside that zone
-  CAAS_AWS_ACCESS_KEY_ID         Route 53 credentials (CAAS_DNS_CLASS=dns.route53.dns)
+  CAAS_DNS_ZONE                  Managed DNS zone (default: ecoeng-osac-ci.devcluster.openshift.com)
+  CAAS_BASE_DOMAIN               Hosted-cluster base domain (default: CAAS_DNS_ZONE)
+  CAAS_DNS_CREDENTIALS_FILE      Credentials file for dns.route53.dns
+                                 (default: ../osac-test-infra.secrets, mode 0600, containing
+                                 ROUTE53_AWS_ACCESS_KEY_ID and ROUTE53_AWS_SECRET_ACCESS_KEY)
+  CAAS_AWS_ACCESS_KEY_ID         Route 53 credentials; set both to bypass the file
   CAAS_AWS_SECRET_ACCESS_KEY
 
 Optional environment:
   CAAS_DNS_CLASS                 DNS backend role (default: dns.route53.dns)
-  CAAS_CLUSTER_TEMPLATE          Cluster template (default: osac.templates.ocp_small)
+  CAAS_CLUSTER_TEMPLATE          Cluster template (default: ocp-small)
   CAAS_CLUSTER_VERSION           Worker ClusterVersion (default: 4.22.0)
   CAAS_APP_IMAGE                 Guest Route test image (default: busybox:1.36.1)
   OSAC_CAAS_RUN_LABEL            Lowercase resource-name suffix
@@ -1324,9 +1775,9 @@ The journal is .artifacts/agentless-net-caas/runs/agentless-caas.json unless
 VLAN_E2E_RUN_DIR names another directory.
 
 The Containerlab topology and its virtual host are single-lab resources: tear
-down any other VLAN lab before running the CaaS profile. Converting an existing
-BMaaS-only OSAC release in place is refused because its address plan has no
-guest ingress range.
+down any other VLAN lab before running the CaaS profile. Converting an
+incompatible release in place is refused; use a profile with a guest ingress
+address range.
 
 Run --cleanup after an interrupted test. Cleanup uses the current deployment
 and does not boot or reinstall the cluster.
@@ -1346,13 +1797,11 @@ on_exit() {
     trap - EXIT
     set +e
     if [[ "$status" != 0 ]]; then
-        printf 'ERROR: preserving CaaS client-link state and test resources after a failed journey\n' >&2
+        printf 'ERROR: preserving CaaS test resources after a failed journey\n' >&2
         PRESERVE_E2E_RECOVERY_ARTIFACTS=true
     fi
-    if [[ "$CLEANUP_MODE" != true && "$status" == 0 ]]; then
-        caas_restore_probe_link
-    fi
     caas_guest_stop
+    caas_remove_credential_files
     vlan_infra_on_exit_tail "$status" 0
 }
 trap on_exit EXIT
@@ -1371,6 +1820,7 @@ if [[ "$CLEANUP_MODE" == true ]]; then
     exit 0
 fi
 
+caas_load_dns_credentials
 caas_validate_inputs
 caas_write_runtime_values
 vlan_infra_up
