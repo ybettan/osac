@@ -2031,6 +2031,56 @@ def test_generic_network_attachment_tasks_need_no_aap_kubernetes_credential() ->
     assert 'status.jobs' in SOURCE
 
 
+def test_shared_lab_subnet_ipam_uses_fabric_and_guest_ingress_ranges(tmp_path: Path) -> None:
+    helpers = function_block("shared_lab_subnet_ipam", "assert_subnet_state")
+    slash_24 = {
+        "gateway_ipv4": "10.250.0.1",
+        "overlay_ipv4_cidrs": [],
+        "physical_ipv4_cidrs": ["10.250.0.0/25", "10.250.0.128/26"],
+        "lb_vip_ipv4_cidrs": ["10.250.0.192/26"],
+    }
+    slash_26 = {
+        "gateway_ipv4": "10.250.1.1",
+        "overlay_ipv4_cidrs": [],
+        "physical_ipv4_cidrs": ["10.250.1.0/27", "10.250.1.32/28"],
+        "lb_vip_ipv4_cidrs": ["10.250.1.48/28"],
+    }
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+{helpers}
+shared_lab_subnet_ipam 10.250.0.0/24
+shared_lab_subnet_ipam 10.250.1.0/26
+assert_shared_lab_subnet_ipam 10.250.0.0/24 {shlex.quote(json.dumps(slash_24))}
+assert_shared_lab_subnet_ipam 10.250.1.0/26 {shlex.quote(json.dumps(slash_26))}
+"""
+
+    result = run_bash(tmp_path, script)
+
+    assert result.returncode == 0, result.stderr
+    outputs = [json.loads(line) for line in result.stdout.splitlines()]
+    assert outputs == [slash_24, slash_26]
+
+    old_all_physical = {
+        "gateway_ipv4": "10.250.0.1",
+        "overlay_ipv4_cidrs": [],
+        "physical_ipv4_cidrs": ["10.250.0.0/24"],
+        "lb_vip_ipv4_cidrs": [],
+    }
+    rejected = run_bash(
+        tmp_path,
+        f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+{helpers}
+assert_shared_lab_subnet_ipam 10.250.0.0/24 {shlex.quote(json.dumps(old_all_physical))}
+""",
+    )
+
+    assert rejected.returncode != 0
+    assert "does not match the shared lab 75% fabric / 25% lbVip layout" in rejected.stderr
+
+
 def test_client_gateway_uses_the_saved_subnet_ipam_plan(tmp_path: Path) -> None:
     helper = function_block("assert_client_gateway", "assert_same_subnet_l2")
     capture = tmp_path / "gateway-ping.txt"

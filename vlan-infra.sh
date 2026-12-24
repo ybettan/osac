@@ -257,7 +257,7 @@ PEER_VIRTUAL_NETWORK_NAME="${PEER_VIRTUAL_NETWORK_NAME:-${VIRTUAL_NETWORK_NAME}-
 VIRTUAL_NETWORK_IPV4_CIDR="${VIRTUAL_NETWORK_IPV4_CIDR:-10.250.0.0/16}"
 SUBNET_ONE_NAME="${SUBNET_ONE_NAME:-${VIRTUAL_NETWORK_NAME}-subnet-a}"
 SUBNET_TWO_NAME="${SUBNET_TWO_NAME:-${VIRTUAL_NETWORK_NAME}-subnet-b}"
-SUBNET_THREE_NAME="${SUBNET_THREE_NAME:-${VIRTUAL_NETWORK_NAME}-subnet-28}"
+SUBNET_THREE_NAME="${SUBNET_THREE_NAME:-${VIRTUAL_NETWORK_NAME}-subnet-26}"
 EXTERNAL_IP_ATTACHMENT_SUBNET_NAME="${VIRTUAL_NETWORK_NAME}-eip-subnet"
 EXTERNAL_IP_ATTACHMENT_SUBNET_CIDR="${OSAC_EIA_SUBNET_IPV4_CIDR:-}"
 SUBNET_ONE_IPV4_CIDR_EXPLICIT=false
@@ -7128,7 +7128,7 @@ verify_suite_cleanup_provider_state() {
     printf '%s\n' "$current" >"$CURRENT_STATE_FILE" || return 1
 
     for uid in "${CLEANUP_VN_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.virtual_networks[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.virtual_networks[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "VirtualNetwork" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted VirtualNetwork API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -7136,7 +7136,7 @@ verify_suite_cleanup_provider_state() {
         fi
     done
     for uid in "${CLEANUP_SUBNET_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.subnets[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.subnets[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "Subnet" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted Subnet API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -7144,7 +7144,7 @@ verify_suite_cleanup_provider_state() {
         fi
     done
     for uid in "${CLEANUP_POOL_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.external_ip_pools[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.external_ip_pools[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "ExternalIPPool" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted ExternalIPPool API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -7152,7 +7152,7 @@ verify_suite_cleanup_provider_state() {
         fi
     done
     for uid in "${CLEANUP_EIP_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.external_ips[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.external_ips[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "ExternalIP" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted ExternalIP API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -7160,7 +7160,7 @@ verify_suite_cleanup_provider_state() {
         fi
     done
     for uid in "${CLEANUP_ATTACHMENT_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.external_ip_attachments[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.external_ip_attachments[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "ExternalIPAttachment" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted ExternalIPAttachment API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -7168,7 +7168,7 @@ verify_suite_cleanup_provider_state() {
         fi
     done
     for uid in "${CLEANUP_NAT_GATEWAY_UIDS[@]}"; do
-        if jq -e --arg uid "$uid" 'any(.nat_gateways[]; .uid == $uid) \
+        if jq -e --arg uid "$uid" 'any(.nat_gateways[]; .uid == $uid)
             or (all(.deleted_resources[]; .kind != "NATGateway" or .api_id != $uid))' \
             <<<"$current" >/dev/null; then
             printf 'Deleted NATGateway API ID %s remains in provider state or lacks a tombstone\n' "$uid" >&2
@@ -8302,8 +8302,8 @@ for label, value in zip(("SUBNET_ONE_IPV4_CIDR", "SUBNET_TWO_IPV4_CIDR", "SUBNET
     if not value:
         continue
     network = ipaddress.ip_network(value, strict=True)
-    if not isinstance(network, ipaddress.IPv4Network) or str(network) != value or network.prefixlen > 28:
-        raise SystemExit(f"{label} must be a canonical IPv4 CIDR with prefix length /28 or shorter")
+    if not isinstance(network, ipaddress.IPv4Network) or str(network) != value or network.prefixlen > 26:
+        raise SystemExit(f"{label} must be a canonical IPv4 CIDR with prefix length /26 or shorter")
     if not network.subnet_of(parent):
         raise SystemExit(f"{label} must be contained by VIRTUAL_NETWORK_IPV4_CIDR")
     children.append((label, network))
