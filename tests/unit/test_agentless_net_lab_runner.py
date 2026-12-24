@@ -4600,6 +4600,31 @@ def run_caas_library(script: str, env: dict[str, str] | None = None):
     )
 
 
+def test_caas_cleanup_requests_power_off_for_prepared_host(tmp_path):
+    state = tmp_path / "hosts.json"
+    state.write_text(json.dumps({"hosts": [{"name": "virtual-bmh-test"}]}))
+    calls = tmp_path / "oc-calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_oc = bin_dir / "oc"
+    fake_oc.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$OC_CALLS\"\n")
+    fake_oc.chmod(0o755)
+    result = run_caas_library(
+        "caas_release_prepared_host_power\n",
+        {
+            "TEMP_DIR": str(tmp_path),
+            "BMAAS_HOST_STATE_FILE": str(state),
+            "OC_CALLS": str(calls),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    call = calls.read_text().strip()
+    assert call.startswith("patch baremetalhost virtual-bmh-test -n host-inventory ")
+    assert "--type=merge" in call
+    assert '{"spec":{"online":false}}' in call
+
+
 def test_caas_cleanup_preserves_the_shared_lab_probe_link(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()

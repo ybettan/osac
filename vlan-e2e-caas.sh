@@ -1434,6 +1434,15 @@ caas_assert_capacity_restored() {
     return 1
 }
 
+caas_release_prepared_host_power() {
+    local name
+    name="$(jq -r '.hosts[0].name // ""' "$(bmaas_host_state_file)" 2>/dev/null || true)"
+    [[ -n "$name" ]] || return 0
+    oc patch baremetalhost "$name" -n "${OSAC_BMH_NAMESPACE:-host-inventory}" \
+        --type=merge -p '{"spec":{"online":false}}' >/dev/null \
+        || return 1
+}
+
 caas_assert_host_released() {
     local attempt name host_json
     [[ -n "$CAAS_POOL_ID" ]] || return 0
@@ -1511,6 +1520,10 @@ caas_cleanup_resources() {
     caas_guest_stop
     if ! caas_delete_cluster; then
         CAAS_CLEANUP_ERRORS+=("Cluster ${CAAS_CLUSTER_ID:-unknown} did not finish deleting")
+        failed=true
+    fi
+    if [[ "$failed" == false ]] && ! caas_release_prepared_host_power; then
+        CAAS_CLEANUP_ERRORS+=("could not request power-off for the prepared BareMetalHost")
         failed=true
     fi
     if [[ "$failed" == false ]] && ! caas_assert_host_released; then
