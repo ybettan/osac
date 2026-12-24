@@ -75,6 +75,7 @@ DHCP_CLIENT_PREFIX="${DHCP_CLIENT_PREFIX:-osac6752-$(date -u +%Y%m%d%H%M%S)}"
 IMPLEMENTATION_BRANCH_NAME="${VLAN_E2E_RUNTIME_BRANCH:-e2e}"
 
 BMAAS_HOST_PORTS_FILE="${BMAAS_HOST_PORTS_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/host-ports.json}"
+SUSHY_PORT="${SUSHY_PORT:-8000}"
 
 # The CaaS runner installs a second lab-only profile: caas-ci plus an
 # AgentlessNet overlay that enables provider networking, CaaS, and the guest
@@ -1467,6 +1468,7 @@ admin_netnode="$5"
 switch1="$6"
 switch2="$7"
 ssh_port="$8"
+fabric_cidr="$9"
 ip link set eth1 up
 ip addr add "${gateway}/24" dev eth1 2>/dev/null || true
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
@@ -1474,6 +1476,11 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 # handled by the interface-specific rule below.
 if ! iptables -t nat -C POSTROUTING -s "$hub_cidr" ! -d "$hub_cidr" -j MASQUERADE >/dev/null 2>&1; then
   iptables -t nat -I POSTROUTING 1 -s "$hub_cidr" ! -d "$hub_cidr" -j MASQUERADE
+fi
+# Provisioning traffic crosses the host fabric bridge before returning through
+# the outer lab edge, so translate it on the net-node before it reaches the host.
+if ! iptables -t nat -C POSTROUTING -s "$fabric_cidr" -o eth2 -j MASQUERADE >/dev/null 2>&1; then
+  iptables -t nat -I POSTROUTING 1 -s "$fabric_cidr" -o eth2 -j MASQUERADE
 fi
 iptables -N OSAC-ADMIN-ROUTE >/dev/null 2>&1 || true
 iptables -F OSAC-ADMIN-ROUTE
@@ -1493,7 +1500,7 @@ iptables -I INPUT 1 -i eth1 -s "${hub_addr}/32" -d "${admin_netnode}/32" -p tcp 
 while iptables -C INPUT -d "$hub_cidr" -i eth1 -j DROP >/dev/null 2>&1; do
   iptables -D INPUT -d "$hub_cidr" -i eth1 -j DROP
 done
-' sh "$HUB_FABRIC_GATEWAY" "$HUB_PRIMARY_CIDR" "$HUB_PRIMARY_ADDRESS" "$MGMT_CIDR" "$ADMIN_NETNODE_ADDRESS" "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS" "$ADMIN_NETNODE_SSH_PORT" \
+' sh "$HUB_FABRIC_GATEWAY" "$HUB_PRIMARY_CIDR" "$HUB_PRIMARY_ADDRESS" "$MGMT_CIDR" "$ADMIN_NETNODE_ADDRESS" "$ADMIN_SWITCH_ONE_ADDRESS" "$ADMIN_SWITCH_TWO_ADDRESS" "$ADMIN_NETNODE_SSH_PORT" "$FABRIC_SUBNET" \
         || die "Could not configure the net-node fabric gateway and admin forwarding path"
 }
 
@@ -7721,6 +7728,274 @@ ensure_worker_boot_nic_on_fabric() {
         || die "Could not attach the worker boot NIC to ${FABRIC_BRIDGE}"
 }
 
+bmaas_redfish_bmc_address() {
+    local current="$1"
+    python3 - "$current" "$HUB_HOST_ADDRESS" "$SUSHY_PORT" <<'PY'
+import sys
+from urllib.parse import urlsplit, urlunsplit
+
+current, address, port = sys.argv[1:]
+parsed = urlsplit(current)
+if parsed.scheme != "redfish-virtualmedia+http" or not parsed.path.startswith("/redfish/v1/Systems/"):
+    raise SystemExit(f"unexpected BareMetalHost BMC address {current!r}")
+if parsed.query or parsed.fragment or not parsed.netloc:
+    raise SystemExit(f"BareMetalHost BMC address is not a plain system URL: {current!r}")
+print(urlunsplit((parsed.scheme, f"{address}:{port}", parsed.path, "", "")))
+PY
+}
+
+bmaas_update_sushy_config() {
+    local config_file="$1" listen_ip="$2" listen_port="$3" status
+    local config_dir
+    config_dir="$(dirname "$config_file")"
+    mkdir -p "$config_dir" || return 1
+    chmod 0700 "$config_dir" || return 1
+    status="$(python3 - "$config_file" "$listen_ip" "$listen_port" "$MGMT_CLONE_NAME" <<'PY'
+import os
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+listen_ip, listen_port, clone_name = sys.argv[2:]
+created = not path.exists()
+if created:
+    content = f'''SUSHY_EMULATOR_LISTEN_IP = "{listen_ip}"
+SUSHY_EMULATOR_LISTEN_PORT = {listen_port}
+SUSHY_EMULATOR_SSL_CERT = None
+SUSHY_EMULATOR_SSL_KEY = None
+SUSHY_EMULATOR_LIBVIRT_URI = "qemu:///system"
+SUSHY_EMULATOR_IGNORE_BOOT_DEVICE = False
+SUSHY_EMULATOR_STORAGE_POOL = "bmh-{clone_name}"
+SUSHY_EMULATOR_BOOT_LOADER_MAP = {{
+    "UEFI": {{
+        "x86_64": "/usr/share/OVMF/OVMF_CODE.secboot.fd"
+    }},
+    "Legacy": {{
+        "x86_64": None
+    }}
+}}
+'''
+else:
+    content = path.read_text()
+replacements = {
+    "SUSHY_EMULATOR_LISTEN_IP": f'"{listen_ip}"',
+    "SUSHY_EMULATOR_LISTEN_PORT": listen_port,
+}
+lines = []
+seen = set()
+for line in content.splitlines():
+    key = line.split("=", 1)[0].strip() if "=" in line else ""
+    if key in replacements:
+        if key not in seen:
+            lines.append(f"{key} = {replacements[key]}")
+            seen.add(key)
+    else:
+        lines.append(line)
+for key, value in replacements.items():
+    if key not in seen:
+        lines.append(f"{key} = {value}")
+updated = "\n".join(lines) + "\n"
+if not created and updated == content:
+    print("unchanged")
+else:
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(updated)
+    temp.chmod(0o600)
+    os.replace(temp, path)
+    print("created" if created else "changed")
+PY
+)" || return 1
+    printf '%s\n' "$status"
+}
+
+bmaas_sushy_healthy() {
+    curl -fsS --connect-timeout 2 --max-time 5 \
+        "http://${HUB_HOST_ADDRESS}:${SUSHY_PORT}/redfish/v1/" >/dev/null 2>&1
+}
+
+bmaas_process_running() {
+    local pid="$1"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    ! grep -q '^State:[[:space:]]*Z' "/proc/${pid}/status" 2>/dev/null
+}
+
+stop_bmaas_sushy_emulator() {
+    local config_file="$1" pid_file="$2" pid attempt alive cmdline
+    local -a pids=() candidates=()
+    if [[ -f "$pid_file" ]]; then
+        pid="$(cat "$pid_file" 2>/dev/null || true)"
+        [[ -n "$pid" ]] && candidates+=("$pid")
+    fi
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] && candidates+=("$pid")
+    done < <(pgrep -f -- "sushy-emulator --config ${config_file}" 2>/dev/null || true)
+    for pid in "${candidates[@]}"; do
+        bmaas_process_running "$pid" || continue
+        [[ "$pid" != "$$" && -r "/proc/${pid}/cmdline" ]] || continue
+        if [[ " ${pids[*]} " == *" ${pid} "* ]]; then
+            continue
+        fi
+        cmdline="$(tr '\0' '\n' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
+        if grep -Eq '(^|/)sushy-emulator$' <<<"$cmdline" \
+            && grep -Fxq -- "$config_file" <<<"$cmdline"; then
+            pids+=("$pid")
+        fi
+    done
+    if ((${#pids[@]} == 0)); then
+        rm -f "$pid_file"
+        return 0
+    fi
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+        alive=false
+        for pid in "${pids[@]}"; do
+            if bmaas_process_running "$pid"; then
+                alive=true
+            fi
+        done
+        [[ "$alive" == true ]] || break
+        sleep 0.5
+    done
+    for pid in "${pids[@]}"; do
+        if bmaas_process_running "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -f "$pid_file"
+}
+
+start_bmaas_sushy_emulator() {
+    local config_file="$1" pid_file="$2" log_file="$3" vmedia_tmp="$4"
+    local pid attempt ready=false
+    mkdir -p "$vmedia_tmp" || die "Could not create the BMaaS Redfish emulator temp directory"
+    chmod 0700 "$vmedia_tmp" || die "Could not restrict the BMaaS Redfish emulator temp directory"
+    : >>"$log_file" || die "Could not prepare the BMaaS Redfish emulator log"
+    chmod 0600 "$log_file" || die "Could not restrict the BMaaS Redfish emulator log"
+    rm -f "$pid_file"
+    SUSHY_VMEDIA_TMP="$vmedia_tmp" TMPDIR="$vmedia_tmp" \
+        setsid sh -c '
+            printf "%s\n" "$$" >"$1"
+            shift
+            exec "$@"
+        ' sh "$pid_file" sushy-emulator --config "$config_file" \
+        >>"$log_file" 2>&1 </dev/null 9>&- &
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+        [[ -s "$pid_file" ]] && break
+        sleep 0.1
+    done
+    [[ -s "$pid_file" ]] || die "Could not record the BMaaS Redfish emulator PID"
+    pid="$(cat "$pid_file")"
+    chmod 0600 "$pid_file" || die "Could not restrict the BMaaS Redfish emulator PID file"
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if bmaas_sushy_healthy; then
+            ready=true
+            break
+        fi
+        if ! bmaas_process_running "$pid"; then
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$ready" != true ]]; then
+        tail -n 80 "$log_file" >&2 || true
+        die "BMaaS Redfish emulator did not become reachable at http://${HUB_HOST_ADDRESS}:${SUSHY_PORT}/redfish/v1/"
+    fi
+}
+
+ensure_bmaas_sushy_emulator() {
+    local config_dir="${HOME}/sushy-${MGMT_CLONE_NAME}"
+    local config_file="${config_dir}/sushy-emulator.conf"
+    local pid_file="${config_dir}/sushy.pid"
+    local log_file="${config_dir}/sushy.log"
+    local vmedia_tmp="${HOME}/sushy-vmedia-tmp-${MGMT_CLONE_NAME}"
+    local bridge_address config_status
+    bridge_address="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null \
+        | awk -v target="${HUB_HOST_ADDRESS}/24" '$4 == target { print $4; exit }')"
+    [[ "$bridge_address" == "${HUB_HOST_ADDRESS}/24" ]] \
+        || die "Host fabric bridge ${FABRIC_BRIDGE} does not carry the BMaaS BMC address ${HUB_HOST_ADDRESS}/24"
+    config_status="$(bmaas_update_sushy_config "$config_file" "$HUB_HOST_ADDRESS" "$SUSHY_PORT")" \
+        || die "Could not configure the BMaaS Redfish emulator at ${config_file}"
+    mkdir -p "$vmedia_tmp" || die "Could not create the BMaaS Redfish emulator temp directory"
+    chmod 0700 "$vmedia_tmp" || die "Could not restrict the BMaaS Redfish emulator temp directory"
+    if [[ "$config_status" != unchanged ]] || ! bmaas_sushy_healthy; then
+        stop_bmaas_sushy_emulator "$config_file" "$pid_file"
+        start_bmaas_sushy_emulator "$config_file" "$pid_file" "$log_file" "$vmedia_tmp"
+        info "Started BMaaS Redfish emulator on fabric endpoint ${HUB_HOST_ADDRESS}:${SUSHY_PORT}."
+    else
+        info "Reusing BMaaS Redfish emulator on fabric endpoint ${HUB_HOST_ADDRESS}:${SUSHY_PORT}."
+    fi
+}
+
+ensure_bmaas_bmh_bmc() {
+    local bmh_name="$1" bmh_namespace="$2"
+    local current current_address new_address patch detached=false status ready=false attempt
+    current="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json)" \
+        || die "Could not read BareMetalHost ${bmh_name}"
+    if jq -e '(.spec.consumerRef // null) != null' <<<"$current" >/dev/null; then
+        die "BareMetalHost ${bmh_name} is already claimed by another consumer"
+    fi
+    current_address="$(jq -er '.spec.bmc.address' <<<"$current")" \
+        || die "Could not read BareMetalHost ${bmh_name} BMC address"
+    new_address="$(bmaas_redfish_bmc_address "$current_address")" \
+        || die "Could not derive the fabric BMC address for BareMetalHost ${bmh_name} from ${current_address}"
+    if [[ "$current_address" != "$new_address" ]]; then
+        info "Detaching BareMetalHost ${bmh_name} before moving its BMC endpoint to ${new_address}..."
+        oc patch bmh "$bmh_name" -n "$bmh_namespace" --type=merge \
+            -p '{"metadata":{"annotations":{"baremetalhost.metal3.io/detached":""}}}' >/dev/null \
+            || die "Could not detach BareMetalHost ${bmh_name} before changing its BMC address"
+        for ((attempt = 1; attempt <= 30; attempt++)); do
+            current="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json)" \
+                || die "Could not read BareMetalHost ${bmh_name} status"
+            if jq -e '.status.operationalStatus == "detached"' <<<"$current" >/dev/null; then
+                detached=true
+                break
+            fi
+            sleep 2
+        done
+        [[ "$detached" == true ]] \
+            || die "BareMetalHost ${bmh_name} did not detach before changing its BMC address"
+        patch="$(jq -nc --arg address "$new_address" \
+            '{spec:{online:true,bmc:{address:$address}}}')" \
+            || die "Could not build the BareMetalHost ${bmh_name} BMC patch"
+        oc patch bmh "$bmh_name" -n "$bmh_namespace" --type=merge -p "$patch" >/dev/null \
+            || die "Could not update BareMetalHost ${bmh_name} to use ${new_address}"
+    fi
+    patch="$(jq -nc --arg address "$new_address" \
+        '{metadata:{annotations:{"baremetalhost.metal3.io/detached":null}},spec:{online:true,bmc:{address:$address}}}')" \
+        || die "Could not build the BareMetalHost ${bmh_name} final BMC patch"
+    oc patch bmh "$bmh_name" -n "$bmh_namespace" --type=merge -p "$patch" >/dev/null \
+        || die "Could not mark BareMetalHost ${bmh_name} online at ${new_address}"
+    info "Pointing BareMetalHost ${bmh_name} at its fabric-reachable BMC endpoint ${new_address}..."
+    for ((attempt = 1; attempt <= 90; attempt++)); do
+        current="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json)" \
+            || die "Could not read BareMetalHost ${bmh_name} status"
+        if jq -e '(.spec.consumerRef // null) != null' <<<"$current" >/dev/null; then
+            die "BareMetalHost ${bmh_name} is already claimed by another consumer"
+        fi
+        if jq -e '
+          .spec.online == true
+          and .status.operationalStatus == "OK"
+          and .status.provisioning.state == "available"
+          and ((.status.errorType // "") == "")
+        ' <<<"$current" >/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    if [[ "$ready" != true ]]; then
+        if [[ -n "${current:-}" ]]; then
+            jq '{spec:{online:.spec.online,bmc:.spec.bmc},status:{operationalStatus:.status.operationalStatus,errorType:.status.errorType,errorMessage:.status.errorMessage,provisioning:.status.provisioning.state}}' \
+                <<<"$current" >&2 || true
+        fi
+        die "BareMetalHost ${bmh_name} did not become reachable and available at ${new_address}"
+    fi
+    info "BareMetalHost ${bmh_name} is reachable at ${new_address} and available for allocation."
+}
+
 # Prepare one reusable virtual BareMetalHost. Existing extra hosts are left
 # untouched; only the selected host is connected to the AgentlessNet fabric.
 bmaas_prepare_hosts() {
@@ -7776,6 +8051,7 @@ bmaas_prepare_hosts() {
                 KUBECONFIG="$KUBECONFIG" \
                 BMH_NAMESPACE="$bmh_namespace" \
                 BMH_COUNT=1 \
+                SUSHY_PORT="$SUSHY_PORT" \
                 BMH_CPU="${BMAAS_HOST_CPU:-4}" \
                 BMH_MEMORY_MIB="${BMAAS_HOST_MEMORY_MIB:-8192}" \
                 bash "$setup_script" 9>&-
@@ -7885,6 +8161,8 @@ PY
         osac.openshift.io/host-type=default --overwrite >/dev/null
     oc annotate bmh "$bmh_name" -n "$bmh_namespace" \
         "osac.openshift.io/interface-macs={\"data-0\":\"${fabric_mac}\"}" --overwrite >/dev/null
+    ensure_bmaas_sushy_emulator
+    ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"
     local hardware_nics ready=false
     hardware_nics="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json \
         | jq -r '.status.hardware.nics[]?.mac | ascii_downcase')"

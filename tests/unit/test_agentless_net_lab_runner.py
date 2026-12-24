@@ -2720,9 +2720,258 @@ def test_bmaas_host_setup_uses_valid_bridge_names_and_recovers_ci_inventory() ->
     assert 'ip -d link show "$host_link"' in helper
     assert '"link-netns ${switch}"' in helper
     assert 'sudo ip link del "$host_link"' in helper
+    assert 'SUSHY_PORT="$SUSHY_PORT"' in helper
     assert helper.index('python3 - "$state_file" "$bmh_name"') < helper.index(
         'virsh domiflist "$bmh_name"'
     )
+    assert helper.index("ensure_bmaas_sushy_emulator") < helper.index(
+        'ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"'
+    )
+    assert helper.index('ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"') < helper.index(
+        "inspect.metal3.io="
+    )
+
+
+def test_bmaas_redfish_endpoint_uses_shared_fabric_address(tmp_path: Path) -> None:
+    helpers = function_block("bmaas_redfish_bmc_address", "bmaas_sushy_healthy")
+    existing_config = tmp_path / "sushy-emulator.conf"
+    existing_config.write_text(
+        'SUSHY_EMULATOR_LISTEN_IP = "192.168.162.1"\n'
+        "SUSHY_EMULATOR_LISTEN_PORT = 8000\n"
+        'SUSHY_EMULATOR_STORAGE_POOL = "bmh-agentless-lab-mgmt"\n'
+    )
+    existing_config.chmod(0o600)
+    new_config = tmp_path / "new" / "sushy-emulator.conf"
+    script = f"""
+set -euo pipefail
+HUB_HOST_ADDRESS=192.168.162.2
+SUSHY_PORT=8000
+MGMT_CLONE_NAME=agentless-lab-mgmt
+{helpers}
+bmaas_redfish_bmc_address 'redfish-virtualmedia+http://192.168.162.1:8000/redfish/v1/Systems/system-uuid'
+bmaas_update_sushy_config {shlex.quote(str(existing_config))} 192.168.162.2 8000
+bmaas_update_sushy_config {shlex.quote(str(existing_config))} 192.168.162.2 8000
+bmaas_update_sushy_config {shlex.quote(str(new_config))} 192.168.162.2 8000
+"""
+
+    result = run_bash(tmp_path, script)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "redfish-virtualmedia+http://192.168.162.2:8000/redfish/v1/Systems/system-uuid",
+        "changed",
+        "unchanged",
+        "created",
+    ]
+    existing_text = existing_config.read_text()
+    assert 'SUSHY_EMULATOR_LISTEN_IP = "192.168.162.2"' in existing_text
+    assert "SUSHY_EMULATOR_LISTEN_PORT = 8000" in existing_text
+    assert 'SUSHY_EMULATOR_STORAGE_POOL = "bmh-agentless-lab-mgmt"' in existing_text
+    assert existing_config.stat().st_mode & 0o777 == 0o600
+    new_text = new_config.read_text()
+    assert 'SUSHY_EMULATOR_LISTEN_IP = "192.168.162.2"' in new_text
+    assert 'SUSHY_EMULATOR_STORAGE_POOL = "bmh-agentless-lab-mgmt"' in new_text
+    assert new_config.stat().st_mode & 0o777 == 0o600
+
+
+def test_bmaas_sushy_emulator_rebinds_to_fabric_endpoint(tmp_path: Path) -> None:
+    helpers = function_block("bmaas_update_sushy_config", "ensure_bmaas_bmh_bmc")
+    home_dir = tmp_path / "home"
+    config_dir = home_dir / "sushy-test-lab"
+    config_dir.mkdir(parents=True, mode=0o700)
+    config_file = config_dir / "sushy-emulator.conf"
+    config_file.write_text(
+        'SUSHY_EMULATOR_LISTEN_IP = "192.168.162.1"\n'
+        "SUSHY_EMULATOR_LISTEN_PORT = 8000\n"
+        'SUSHY_EMULATOR_STORAGE_POOL = "bmh-test-lab"\n'
+    )
+    config_file.chmod(0o600)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_ip = bin_dir / "ip"
+    fake_ip.write_text(
+        """#!/bin/sh
+printf '%s\\n' "2: br-test    inet 192.0.2.2/24 scope global br-test"
+"""
+    )
+    fake_ip.chmod(0o755)
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        """#!/bin/sh
+printf '%s\\n' "$*" >>"$FAKE_CURL_LOG"
+exit 0
+"""
+    )
+    fake_curl.chmod(0o755)
+    fake_sushy = bin_dir / "sushy-emulator"
+    fake_sushy.write_text(
+        """#!/bin/sh
+printf '%s\\n' "$*" >>"$FAKE_SUSHY_LOG"
+trap 'exit 0' TERM INT
+while :; do sleep 0.2; done
+"""
+    )
+    fake_sushy.chmod(0o755)
+    script = f"""
+set -euo pipefail
+HOME={shlex.quote(str(home_dir))}
+MGMT_CLONE_NAME=test-lab
+FABRIC_BRIDGE=br-test
+HUB_HOST_ADDRESS=192.0.2.2
+SUSHY_PORT=8000
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+pid_file={shlex.quote(str(config_dir / "sushy.pid"))}
+cleanup() {{
+    if [[ -f "$pid_file" ]]; then
+        pid="$(cat "$pid_file" 2>/dev/null || true)"
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    fi
+}}
+trap cleanup EXIT
+exec 9>{shlex.quote(str(tmp_path / "runner.lock"))}
+flock -n 9
+{helpers}
+ensure_bmaas_sushy_emulator
+grep -Fq 'SUSHY_EMULATOR_LISTEN_IP = "192.0.2.2"' {shlex.quote(str(config_file))}
+first_pid="$(cat "$pid_file")"
+kill -0 "$first_pid"
+sed -i 's/192.0.2.2/192.0.2.9/' {shlex.quote(str(config_file))}
+ensure_bmaas_sushy_emulator
+second_pid="$(cat "$pid_file")"
+[[ "$second_pid" != "$first_pid" ]]
+if bmaas_process_running "$first_pid"; then
+    printf 'old sushy process %s survived rebind\\n' "$first_pid" >&2
+    exit 1
+fi
+grep -Fq 'SUSHY_EMULATOR_LISTEN_IP = "192.0.2.2"' {shlex.quote(str(config_file))}
+exec 9>&-
+exec 8>{shlex.quote(str(tmp_path / "runner.lock"))}
+flock -n 8
+exec 8>&-
+"""
+
+    result = run_bash(
+        tmp_path,
+        script,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_CURL_LOG": str(tmp_path / "curl.log"),
+            "FAKE_SUSHY_LOG": str(tmp_path / "sushy.log"),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (config_file.stat().st_mode & 0o777) == 0o600
+    starts = (tmp_path / "sushy.log").read_text().splitlines()
+    assert len(starts) == 2
+    assert all(str(config_file) in line for line in starts)
+
+
+def test_bmaas_bmh_bmc_update_restores_online_and_waits_for_healthy_host(
+    tmp_path: Path,
+) -> None:
+    address_helper = function_block("bmaas_redfish_bmc_address", "bmaas_update_sushy_config")
+    bmh_helper = function_block("ensure_bmaas_bmh_bmc", "bmaas_prepare_hosts")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    oc_log = tmp_path / "oc.log"
+    oc_state = tmp_path / "oc.state"
+    fake_oc = bin_dir / "oc"
+    fake_oc.write_text(
+        """#!/bin/sh
+count=0
+if [ -f "$FAKE_OC_STATE" ]; then count=$(cat "$FAKE_OC_STATE"); fi
+case "$*" in
+  *"get bmh test-bmh -n host-inventory -o json"*)
+    if [ "$count" -ge 3 ]; then
+      printf '%s\\n' "$FAKE_BMH_READY"
+    elif [ "$count" -ge 1 ]; then
+      printf '%s\\n' "$FAKE_BMH_DETACHED"
+    else
+      printf '%s\\n' "$FAKE_BMH_INITIAL"
+    fi
+    ;;
+  *"patch bmh test-bmh -n host-inventory"*)
+    printf '%s\\n' "$*" >>"$FAKE_OC_LOG"
+    count=$((count + 1))
+    printf '%s\\n' "$count" >"$FAKE_OC_STATE"
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"""
+    )
+    fake_oc.chmod(0o755)
+    new_address = "redfish-virtualmedia+http://192.168.162.2:8000/redfish/v1/Systems/system-uuid"
+    bmh_initial = {
+        "spec": {
+            "online": False,
+            "bmc": {
+                "address": "redfish-virtualmedia+http://192.168.162.1:8000/redfish/v1/Systems/system-uuid"
+            },
+        },
+        "status": {
+            "operationalStatus": "error",
+            "errorType": "registration error",
+            "provisioning": {"state": "available"},
+        },
+    }
+    bmh_detached = {
+        "spec": bmh_initial["spec"],
+        "status": {
+            "operationalStatus": "detached",
+            "errorType": "",
+            "provisioning": {"state": "available"},
+        },
+    }
+    bmh_ready = {
+        "spec": {"online": True, "bmc": {"address": new_address}},
+        "status": {
+            "operationalStatus": "OK",
+            "errorType": "",
+            "provisioning": {"state": "available"},
+        },
+    }
+    script = f"""
+set -euo pipefail
+HUB_HOST_ADDRESS=192.168.162.2
+SUSHY_PORT=8000
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ printf 'INFO: %s\\n' "$*" >&2; }}
+{address_helper}
+{bmh_helper}
+ensure_bmaas_bmh_bmc test-bmh host-inventory
+"""
+
+    result = run_bash(
+        tmp_path,
+        script,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_OC_LOG": str(oc_log),
+            "FAKE_OC_STATE": str(oc_state),
+            "FAKE_BMH_INITIAL": json.dumps(bmh_initial),
+            "FAKE_BMH_DETACHED": json.dumps(bmh_detached),
+            "FAKE_BMH_READY": json.dumps(bmh_ready),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    patches = [line for line in oc_log.read_text().splitlines() if line.startswith("patch bmh ")]
+    assert len(patches) == 3
+    assert '"baremetalhost.metal3.io/detached":""' in patches[0]
+    assert new_address in patches[1]
+    assert '"online":true' in patches[1]
+    assert new_address in patches[2]
+    assert '"online":true' in patches[2]
+    assert '"baremetalhost.metal3.io/detached":null' in patches[2]
+    assert "BareMetalHost test-bmh is reachable" in result.stderr
 
 
 def test_bmaas_host_link_is_wired_into_the_boxen_switch_guest(tmp_path) -> None:
@@ -4699,6 +4948,9 @@ def test_fabric_isolation_orders_admin_gateway_before_hub_primary_move() -> None
         < gateway.index("iptables -I FORWARD 1 -j OSAC-ADMIN-ROUTE")
     assert gateway.index("while iptables -C INPUT -i eth1") \
         < gateway.index("iptables -I INPUT 1 -i eth1")
+    assert 'iptables -t nat -C POSTROUTING -s "$fabric_cidr" -o eth2 -j MASQUERADE' in gateway
+    assert 'iptables -t nat -I POSTROUTING 1 -s "$fabric_cidr" -o eth2 -j MASQUERADE' in gateway
+    assert '"$ADMIN_NETNODE_SSH_PORT" "$FABRIC_SUBNET"' in gateway
 
 
 def test_hub_primary_static_config_precedes_tap_move_and_persists_domain(tmp_path):
@@ -4813,6 +5065,53 @@ def test_outer_edge_nat_only_matches_traffic_from_the_lab_edge_bridge() -> None:
     assert '-D POSTROUTING -s "$route_spec" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
     assert '-A PREROUTING -i "$LAB_EDGE_BRIDGE" -j MARK' in block
     assert 'POSTROUTING -s "$route_spec" -m mark --mark "$LAB_EDGE_NAT_MARK" ! -o "$LAB_EDGE_BRIDGE" -j MASQUERADE' in block
+
+
+def test_netnode_hub_gateway_snats_fabric_egress_before_outer_edge(tmp_path: Path) -> None:
+    helper = function_block("ensure_netnode_hub_gateway", "ensure_aap_ssh_key")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker.args"
+    fake_docker = bin_dir / "docker"
+    fake_docker.write_text(
+        """#!/bin/sh
+printf '%s\\n' "$*" >"$FAKE_DOCKER_LOG"
+"""
+    )
+    fake_docker.chmod(0o755)
+    script = f"""
+set -euo pipefail
+CONTAINERLAB_NET_NODE=clab-test-net-node
+HUB_FABRIC_GATEWAY=192.168.162.1
+HUB_PRIMARY_CIDR=192.168.162.0/24
+HUB_PRIMARY_ADDRESS=192.168.162.10
+MGMT_CIDR=192.168.188.0/24
+ADMIN_NETNODE_ADDRESS=192.168.188.30
+ADMIN_SWITCH_ONE_ADDRESS=192.168.188.11
+ADMIN_SWITCH_TWO_ADDRESS=192.168.188.12
+ADMIN_NETNODE_SSH_PORT=2222
+FABRIC_SUBNET=192.168.184.0/24
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+{helper}
+ensure_netnode_hub_gateway
+"""
+
+    result = run_bash(
+        tmp_path,
+        script,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_DOCKER_LOG": str(docker_log),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    call = docker_log.read_text()
+    assert 'iptables -t nat -C POSTROUTING -s "$fabric_cidr" -o eth2 -j MASQUERADE' in call
+    assert 'iptables -t nat -I POSTROUTING 1 -s "$fabric_cidr" -o eth2 -j MASQUERADE' in call
+    assert call.rstrip().endswith(
+        "192.168.188.12 2222 192.168.184.0/24"
+    )
 
 
 def test_tenant_exists_is_false_when_private_get_fails_under_conditional(tmp_path):
