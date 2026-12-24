@@ -1648,6 +1648,42 @@ assert_new_vlans_avoid_baseline() {
         || die "AgentlessNet allocated a VLAN already present or reserved on a configured switch"
 }
 
+shared_lab_subnet_ipam() {
+    local cidr="$1"
+    python3 - "$cidr" <<'PY'
+import ipaddress
+import json
+import sys
+
+network = ipaddress.ip_network(sys.argv[1], strict=True)
+if not isinstance(network, ipaddress.IPv4Network) or network.prefixlen > 26:
+    raise SystemExit(f"{sys.argv[1]} must be a canonical IPv4 /26 or larger")
+size = network.num_addresses
+quarter = size // 4
+base = int(network.network_address)
+
+def ranges(start, end):
+    return [str(cidr) for cidr in ipaddress.summarize_address_range(
+        ipaddress.IPv4Address(start), ipaddress.IPv4Address(end - 1))]
+
+print(json.dumps({
+    "gateway_ipv4": str(ipaddress.IPv4Address(base + 1)),
+    "overlay_ipv4_cidrs": [],
+    "physical_ipv4_cidrs": ranges(base, base + 3 * quarter),
+    "lb_vip_ipv4_cidrs": ranges(base + 3 * quarter, base + size),
+}, sort_keys=True))
+PY
+}
+
+assert_shared_lab_subnet_ipam() {
+    local cidr="$1" ipam="$2" label expected
+    label="${3:-Subnet $cidr}"
+    expected="$(shared_lab_subnet_ipam "$cidr")" \
+        || die "Could not compute the shared lab IPAM for ${cidr}"
+    jq -e --argjson expected "$expected" '. == $expected' <<<"$ipam" >/dev/null \
+        || die "${label} IPAM does not match the shared lab 75% fabric / 25% lbVip layout"
+}
+
 assert_subnet_state() {
     local fulfillment_id="$1" parent_fulfillment_id="$2" expected_cidr="$3"
     local cr_json parent_cr subnet_api_id parent_api_id cr_name entry parent_entry ipam
@@ -1697,11 +1733,7 @@ assert_subnet_state() {
     gateway="$(jq -r '.ipam.gateway_ipv4' <<<"$entry")"
     read -r network_address expected_netmask \
         < <(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1], strict=True); print(n.network_address, n.netmask)' "$expected_cidr")
-    jq -e --argjson prefix "${expected_cidr#*/}" '
-      (.physical_ipv4_cidrs | length > 0)
-      and (.overlay_ipv4_cidrs | length == 0)
-      and (.lb_vip_ipv4_cidrs | length == 0)' <<<"$ipam" >/dev/null \
-        || die "Subnet ${fulfillment_id} IPAM is not all-physical"
+    assert_shared_lab_subnet_ipam "$expected_cidr" "$ipam" "Subnet ${fulfillment_id}"
 
     link_json="$(netnode ip netns exec "$namespace_name" ip -j -d link show dev "$vlan_interface")"
     jq -e --arg alias "osac-subnet:${subnet_api_id}" --argjson vlan "$vlan_id" '
@@ -2002,8 +2034,8 @@ if transit.overlaps(parent):
 
 def validate(value, label):
     network = ipaddress.ip_network(value, strict=True)
-    if not isinstance(network, ipaddress.IPv4Network) or network.prefixlen > 28 or str(network) != value:
-        raise SystemExit(f"{label} must be a canonical IPv4 subnet of /28 or larger")
+    if not isinstance(network, ipaddress.IPv4Network) or network.prefixlen > 26 or str(network) != value:
+        raise SystemExit(f"{label} must be a canonical IPv4 subnet of /26 or larger")
     if not network.subnet_of(parent):
         raise SystemExit(f"{label} must be inside the requested VirtualNetwork")
     if network.overlaps(transit):
@@ -2059,8 +2091,8 @@ if any(value.overlaps(parent) for value in transits):
 
 def validate(value: str, label: str):
     network = ipaddress.ip_network(value, strict=True)
-    if not isinstance(network, ipaddress.IPv4Network) or network.prefixlen > 28 or str(network) != value:
-        raise SystemExit(f"{label} must be a canonical IPv4 subnet of /28 or larger")
+    if not isinstance(network, ipaddress.IPv4Network) or network.prefixlen > 26 or str(network) != value:
+        raise SystemExit(f"{label} must be a canonical IPv4 subnet of /26 or larger")
     if not network.subnet_of(parent) or any(network.overlaps(transit) for transit in transits):
         raise SystemExit(f"{label} must be inside the parent and outside both transit ranges")
     return network
@@ -2140,7 +2172,7 @@ attach_nat_gateway_dhcp_client() {
     assert_client_gateway "$client" "$subnet_entry"
 }
 
-resolve_test_subnet_28_cidr() {
+resolve_test_subnet_26_cidr() {
     local parent_cidr="$1" transit_cidr="$2" used_cidr="$3" subnet_output
     subnet_output="$(python3 - "$parent_cidr" "$transit_cidr" "$used_cidr" \
         "$SUBNET_THREE_IPV4_CIDR" <<'PY'
@@ -2157,18 +2189,18 @@ if not used.subnet_of(parent) or used.overlaps(transit):
     raise SystemExit("The active Subnet CIDR is outside its parent or overlaps transit")
 if override:
     candidate = ipaddress.ip_network(override, strict=True)
-    if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 28 or str(candidate) != override:
-        raise SystemExit("SUBNET_THREE_IPV4_CIDR must be a canonical IPv4 /28")
+    if not isinstance(candidate, ipaddress.IPv4Network) or candidate.prefixlen != 26 or str(candidate) != override:
+        raise SystemExit("SUBNET_THREE_IPV4_CIDR must be a canonical IPv4 /26")
     if not candidate.subnet_of(parent) or candidate.overlaps(transit) or candidate.overlaps(used):
         raise SystemExit("SUBNET_THREE_IPV4_CIDR overlaps an excluded network")
 else:
-    candidate = next((network for network in parent.subnets(new_prefix=28)
+    candidate = next((network for network in parent.subnets(new_prefix=26)
                       if not network.overlaps(transit) and not network.overlaps(used)), None)
     if candidate is None:
-        raise SystemExit("VirtualNetwork CIDR has no free /28 test Subnet outside transit and active Subnets")
+        raise SystemExit("VirtualNetwork CIDR has no free /26 test Subnet outside transit and active Subnets")
 print(candidate)
 PY
-    )" || die "Could not select a non-overlapping /28 test Subnet"
+    )" || die "Could not select a non-overlapping /26 test Subnet"
     SUBNET_THREE_IPV4_CIDR="$subnet_output"
 }
 
@@ -2510,29 +2542,31 @@ save_current_state
 assert_baseline_state_unchanged
 recreate_dhcp_client_container b1
 
-info "Verifying the API rejects a /30 Subnet before provider allocation..."
-resolve_test_subnet_28_cidr "$VIRTUAL_NETWORK_IPV4_CIDR" "$FIRST_TRANSIT_CIDR" \
+info "Verifying the API rejects a /27 Subnet before provider allocation..."
+resolve_test_subnet_26_cidr "$VIRTUAL_NETWORK_IPV4_CIDR" "$FIRST_TRANSIT_CIDR" \
     "$SUBNET_ONE_IPV4_CIDR"
-SUBNET_THIRTY_CIDR="$(python3 -c 'import ipaddress,sys; print(next(ipaddress.ip_network(sys.argv[1], strict=True).subnets(new_prefix=30)))' \
+SUBNET_BEYOND_PLAN_CIDR="$(python3 -c 'import ipaddress,sys; print(next(ipaddress.ip_network(sys.argv[1], strict=True).subnets(new_prefix=27)))' \
     "$SUBNET_THREE_IPV4_CIDR")"
-SUBNET_THIRTY_NAME="${VIRTUAL_NETWORK_NAME}-subnet-30-rejected"
-SUBNET_THIRTY_OUTPUT="${TEMP_DIR}/create-subnet-30-rejected.out"
+SUBNET_BEYOND_PLAN_NAME="${VIRTUAL_NETWORK_NAME}-subnet-27-rejected"
+SUBNET_BEYOND_PLAN_OUTPUT="${TEMP_DIR}/create-subnet-27-rejected.out"
 SUBNETS_BEFORE_SMALL_REJECTION="$(state_snapshot | jq -cS '.subnets')"
-if create_subnet "$SUBNET_THIRTY_NAME" "$FIRST_FULFILLMENT_ID" \
-    "$SUBNET_THIRTY_CIDR" "$SUBNET_THIRTY_OUTPUT"; then
-    die "Fulfillment accepted unsupported /30 Subnet ${SUBNET_THIRTY_CIDR}"
+if create_subnet "$SUBNET_BEYOND_PLAN_NAME" "$FIRST_FULFILLMENT_ID" \
+    "$SUBNET_BEYOND_PLAN_CIDR" "$SUBNET_BEYOND_PLAN_OUTPUT"; then
+    die "Fulfillment accepted unsupported /27 Subnet ${SUBNET_BEYOND_PLAN_CIDR}"
 fi
-[[ ! -e "${SUBNET_THIRTY_OUTPUT}.id" ]] \
-    || die "Rejected /30 Subnet unexpectedly returned a Fulfillment ID"
-SUBNET_THIRTY_ITEMS="$(cleanup_cli_list_json subnet \
-    "this.metadata.name == \"${SUBNET_THIRTY_NAME}\"")"
-[[ "$(jq -er 'length' <<<"$SUBNET_THIRTY_ITEMS")" == 0 ]] \
-    || die "Rejected /30 Subnet was persisted in Fulfillment"
+grep -Fq 'prefix /27 exceeds the address plan prefix limit /26' "$SUBNET_BEYOND_PLAN_OUTPUT" \
+    || die "Rejected /27 Subnet did not report the /26 address plan prefix limit"
+[[ ! -e "${SUBNET_BEYOND_PLAN_OUTPUT}.id" ]] \
+    || die "Rejected /27 Subnet unexpectedly returned a Fulfillment ID"
+SUBNET_BEYOND_PLAN_ITEMS="$(cleanup_cli_list_json subnet \
+    "this.metadata.name == \"${SUBNET_BEYOND_PLAN_NAME}\"")"
+[[ "$(jq -er 'length' <<<"$SUBNET_BEYOND_PLAN_ITEMS")" == 0 ]] \
+    || die "Rejected /27 Subnet was persisted in Fulfillment"
 [[ "$(state_snapshot | jq -cS '.subnets')" == "$SUBNETS_BEFORE_SMALL_REJECTION" ]] \
-    || die "Rejected /30 Subnet allocated provider state"
+    || die "Rejected /27 Subnet allocated provider state"
 
-info "Creating a /28 Subnet and verifying its physical DHCP allocation..."
-SUBNET_THREE_OUTPUT="${TEMP_DIR}/create-subnet-28.out"
+info "Creating a /26 Subnet and verifying its physical DHCP allocation..."
+SUBNET_THREE_OUTPUT="${TEMP_DIR}/create-subnet-26.out"
 create_subnet "$SUBNET_THREE_NAME" "$FIRST_FULFILLMENT_ID" \
     "$SUBNET_THREE_IPV4_CIDR" "$SUBNET_THREE_OUTPUT"
 SUBNET_THREE_FULFILLMENT_ID="$(cat "${SUBNET_THREE_OUTPUT}.id")"
@@ -2547,25 +2581,21 @@ assert_subnet_state "$SUBNET_THREE_FULFILLMENT_ID" "$FIRST_FULFILLMENT_ID" \
 SUBNET_THREE_ENTRY="$(get_subnet_state_entry "$SUBNET_THREE_API_ID")"
 SUBNET_THREE_VLAN_ID="$(jq -r '.vlan_id' <<<"$SUBNET_THREE_ENTRY")"
 SUBNET_THREE_VLAN_INTERFACE="$(jq -r '.vlan_interface' <<<"$SUBNET_THREE_ENTRY")"
-[[ "$(jq -e --arg cidr "$SUBNET_THREE_IPV4_CIDR" \
-    '.ipam.physical_ipv4_cidrs == [$cidr]' <<<"$SUBNET_THREE_ENTRY")" == true ]] \
-    || die "The /28 Subnet does not use its supplied physical address range"
-[[ "$(jq -c '.ipam.overlay_ipv4_cidrs' <<<"$SUBNET_THREE_ENTRY")" == '[]' \
-    && "$(jq -c '.ipam.lb_vip_ipv4_cidrs' <<<"$SUBNET_THREE_ENTRY")" == '[]' ]] \
-    || die "The /28 Subnet IPAM plan includes a nonphysical range"
+assert_shared_lab_subnet_ipam "$SUBNET_THREE_IPV4_CIDR" \
+    "$(jq -c '.ipam' <<<"$SUBNET_THREE_ENTRY")" "The /26 Subnet"
 assert_new_vlans_avoid_baseline "$SUBNET_ONE_VLAN_ID" "$SUBNET_THREE_VLAN_ID"
 attach_client_to_subnet b1 "$SUBNET_THREE_FULFILLMENT_ID"
 start_dhcp_client b1
 discover_client_dhcp_lease b1
 write_client_lease_expectations "b1=$SUBNET_THREE_ENTRY"
 assert_real_client_leases b1
-info "DHCP client B1 received a usable address from the /28 physical range."
+info "DHCP client B1 received a usable address from the /26 physical range."
 assert_client_gateway b1 "$SUBNET_THREE_ENTRY"
-printf 'Subnet /28 lease: client=%s address=%s gateway=%s VLAN=%s\n' \
+printf 'Subnet /26 lease: client=%s address=%s gateway=%s VLAN=%s\n' \
     "$(<"$TEMP_DIR/client-b1.mac")" "$(jq -r '.address' "$TEMP_DIR/client-b1.lease.json")" \
     "$(jq -r '.ipam.gateway_ipv4' <<<"$SUBNET_THREE_ENTRY")" "$SUBNET_THREE_VLAN_ID"
 
-info "Detaching B1 and deleting the /28 Subnet while Subnet A remains usable..."
+info "Detaching B1 and deleting the /26 Subnet while Subnet A remains usable..."
 detach_dhcp_client b1
 delete_subnet_by_id "$SUBNET_THREE_FULFILLMENT_ID"
 THIRD_SUBNET_DELETE_AAP_JOB_ID="$LAST_SUBNET_DELETE_AAP_JOB_ID"
@@ -3275,13 +3305,13 @@ assert_legacy_provider_state_unchanged \
     || die "The legacy AgentlessNet database was not preserved"
 case "$VLAN_E2E_SUITE" in
     full)
-        info "Local AgentlessNet VLAN lab E2E passed: ExternalIP allocation/replay/release and synthetic-target ExternalIPAttachment ingress, VN-wide NATGateway SNAT and observed source address, independent Subnet lifecycle, overlapping VirtualNetworks, stored-input replay, internal VLAN exclusion, AAP DHCP attachment and lease lookup for test clients, gateway and same-Subnet L2 traffic across leaves, DHCP service restart, /28 allocation with /30 rejection, peer-preserving lifecycle, and ordered cleanup. Remote BGP convergence and physical hardware are not covered."
+        info "Local AgentlessNet VLAN lab E2E passed: ExternalIP allocation/replay/release and synthetic-target ExternalIPAttachment ingress, VN-wide NATGateway SNAT and observed source address, independent Subnet lifecycle, overlapping VirtualNetworks, stored-input replay, internal VLAN exclusion, AAP DHCP attachment and lease lookup for test clients, gateway and same-Subnet L2 traffic across leaves, DHCP service restart, /26 allocation with /27 rejection, peer-preserving lifecycle, and ordered cleanup. Remote BGP convergence and physical hardware are not covered."
         ;;
     virtual-network)
         info "VirtualNetwork-only E2E passed: one VN was created, verified, deleted, and cleaned up."
         ;;
     subnet-dhcp)
-        info "Subnet/DHCP-only E2E passed: Subnet, stored-input replay, DHCP client, /28 allocation and /30 rejection, and temporary parent VN cleanup passed."
+        info "Subnet/DHCP-only E2E passed: Subnet, stored-input replay, DHCP client, /26 allocation and /27 rejection, and temporary parent VN cleanup passed."
         ;;
     external-ip-pool)
         info "ExternalIPPool-only E2E passed: one pool was created, verified, deleted, and cleaned up."
