@@ -4530,7 +4530,16 @@ def test_caas_runner_cleans_up_only_through_the_run_journal() -> None:
     assert "caas_cli delete cluster" in runner
     assert "--catalog-item" in runner
     assert "--node-set" in runner
-    assert "--network-attachment" in runner
+    # The Cluster relies on tenant default networking instead of an explicit
+    # attachment, which matches the CaaS CI defaulting path.
+    assert "--network-attachment" not in runner
+    assert "caas_assert_cluster_template" in runner
+    assert "osac.private.v1.ClusterCatalogItems/Create" in runner
+    assert "osac.private.v1.ClusterCatalogItems/Delete" in runner
+    assert "status.workers[]?.instance.id" in runner
+    assert "ClusterAvailable" in runner
+    assert "WorkersReady" in runner
+    assert "caas_assert_dns_configuration" in runner
     # The runner never creates its own networking resources.
     for forbidden in (
         "caas_cli create virtualnetwork",
@@ -4538,6 +4547,725 @@ def test_caas_runner_cleans_up_only_through_the_run_journal() -> None:
         "caas_cli create externalip",
         "caas_cli create natgateway",
         "caas_cli create externalipattachment",
+    ):
+        assert forbidden not in runner
+
+
+def test_caas_runner_proves_public_dns_and_tls_without_local_overrides() -> None:
+    runner = CAAS_RUNNER.read_text()
+
+    assert "/etc/hosts" not in runner
+    assert "--no-check-certificate" not in runner
+    assert "insecure-skip-tls-verify=true" not in runner
+    external = runner[
+        runner.index("caas_assert_external_paths() {") : runner.index("# --- Deletion and cleanup")
+    ]
+    assert "caas_wait_for_public_dns" in external
+    assert "caas_probe_https_verified" in external
+    probe = runner[
+        runner.index("caas_probe_https_verified() {") : runner.index("caas_fetch_ingress_ca() {")
+    ]
+    assert "ssl.create_default_context(cafile=ca_file)" in probe
+    assert "urllib.request.urlopen" in probe
+    assert "caas_assert_dns_withdrawn" in runner
+    assert "caas-ingress-ca.pem" in runner
+
+
+def run_caas_library(script: str, env: dict[str, str] | None = None):
+    environment = os.environ.copy()
+    environment.update(env or {})
+    prefix = (
+        "set -euo pipefail\nexport VLAN_E2E_CAAS_LIBRARY=true\n"
+        f"source {shlex.quote(str(CAAS_RUNNER))}\n"
+    )
+    if environment.get("TEMP_DIR"):
+        prefix += f"TEMP_DIR={shlex.quote(environment['TEMP_DIR'])}\n"
+    return subprocess.run(
+        ["bash", "-c", prefix + script],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=10,
+    )
+
+
+def test_caas_cleanup_preserves_the_shared_lab_probe_link(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "agentless-caas.json").write_text(
+        json.dumps(
+            {
+                "run_label": "test",
+                "prefix": "agentless-caas-test",
+                "cleaned": False,
+            }
+        )
+    )
+    events = tmp_path / "events"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\nprintf 'docker %s\\n' \"$*\" >> \"$EVENTS\"\nexit 0\n")
+    docker.chmod(0o755)
+    result = run_caas_library(
+        """
+caas_journal_load() { return 0; }
+caas_cleanup_resources() { printf 'cleanup\n' >> "$EVENTS"; return 0; }
+caas_probe_node() {
+    printf 'node %s\n' "$*" >> "$EVENTS"
+    case "$*" in
+        *"ip -o -4 addr show dev eth2"*) printf '192.0.2.1/30\n' ;;
+    esac
+    return 0
+}
+caas_probe_client() {
+    printf 'client %s\n' "$*" >> "$EVENTS"
+    case "$*" in
+        *"ip route show"*) printf '198.18.0.0/24 via 192.0.2.1 dev eth1\n' ;;
+        *"ip -o -4 addr show dev eth1"*) printf '192.0.2.2/30\n' ;;
+    esac
+    return 0
+}
+run_caas_cleanup
+""",
+        {
+            "TEMP_DIR": str(tmp_path),
+            "VLAN_E2E_RUN_DIR": str(run_dir),
+            "EVENTS": str(events),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CAAS_PREFIX": "agentless-caas-test",
+            "CAAS_POOL_CIDR": "198.18.0.0/24",
+            "CAAS_PROBE_NODE_ADDRESS": "192.0.2.1",
+            "CAAS_PROBE_CLIENT_ADDRESS": "192.0.2.2",
+            "CAAS_PROBE_UPLINK_INTERFACE": "eth2",
+            "CAAS_PROBE_CLIENT_INTERFACE": "eth1",
+            "CAAS_PROBE_LINK_CIDR_SUFFIX": "30",
+            "CONTAINERLAB_NET_NODE": "net-node",
+            "CONTAINERLAB_UPSTREAM_ROUTER": "upstream-router",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert events.read_text().splitlines() == ["cleanup"]
+
+
+def test_caas_runner_loads_route53_credentials_from_file_without_leaking(tmp_path):
+    credentials = tmp_path / "secrets"
+    credentials.write_text(
+        "# local test fixture\nexport ROUTE53_AWS_ACCESS_KEY_ID='FILE_ACCESS'\n"
+        'ROUTE53_AWS_SECRET_ACCESS_KEY="FILE_SECRET"\nEC2_AWS_ACCESS_KEY_ID=\n'
+    )
+    credentials.chmod(0o600)
+    result = run_caas_library(
+        'caas_load_dns_credentials\n'
+        'if [[ "$CAAS_AWS_ACCESS_KEY_ID" == "$EXPECTED_ACCESS" '
+        '&& "$CAAS_AWS_SECRET_ACCESS_KEY" == "$EXPECTED_SECRET" ]]; then\n'
+        '    printf "MAPPED\\n"\nfi\n',
+        {
+            "CAAS_DNS_CREDENTIALS_FILE": str(credentials),
+            "TEMP_DIR": str(tmp_path),
+            "EXPECTED_ACCESS": "FILE_ACCESS",
+            "EXPECTED_SECRET": "FILE_SECRET",
+            "CAAS_AWS_ACCESS_KEY_ID": "",
+            "CAAS_AWS_SECRET_ACCESS_KEY": "",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "MAPPED" in result.stdout
+    for value in ("FILE_ACCESS", "FILE_SECRET"):
+        assert value not in result.stdout
+        assert value not in result.stderr
+
+
+def test_caas_runner_prefers_explicit_credentials_over_file(tmp_path):
+    result = run_caas_library(
+        'caas_load_dns_credentials\n'
+        'if [[ "$CAAS_AWS_ACCESS_KEY_ID" == "ENV_ACCESS" '
+        '&& "$CAAS_AWS_SECRET_ACCESS_KEY" == "ENV_SECRET" ]]; then\n'
+        '    printf "MAPPED\\n"\nfi\n',
+        {
+            "CAAS_DNS_CREDENTIALS_FILE": str(tmp_path / "missing"),
+            "TEMP_DIR": str(tmp_path),
+            "CAAS_AWS_ACCESS_KEY_ID": "ENV_ACCESS",
+            "CAAS_AWS_SECRET_ACCESS_KEY": "ENV_SECRET",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert "MAPPED" in result.stdout
+
+
+def test_caas_runner_rejects_partial_or_unsafe_credentials(tmp_path):
+    credentials = tmp_path / "secrets"
+    credentials.write_text(
+        "ROUTE53_AWS_ACCESS_KEY_ID=FILE_ACCESS\n"
+        "ROUTE53_AWS_SECRET_ACCESS_KEY=FILE_SECRET\n"
+    )
+    credentials.chmod(0o600)
+    partial = run_caas_library(
+        "caas_load_dns_credentials",
+        {
+            "CAAS_DNS_CREDENTIALS_FILE": str(credentials),
+            "TEMP_DIR": str(tmp_path),
+            "CAAS_AWS_ACCESS_KEY_ID": "ONLY_ONE",
+            "CAAS_AWS_SECRET_ACCESS_KEY": "",
+        },
+    )
+    assert partial.returncode != 0
+    assert "both CAAS_AWS_ACCESS_KEY_ID and CAAS_AWS_SECRET_ACCESS_KEY" in partial.stderr
+    assert "ONLY_ONE" not in partial.stderr
+
+    credentials.chmod(0o644)
+    unsafe = run_caas_library(
+        "caas_load_dns_credentials",
+        {
+            "CAAS_DNS_CREDENTIALS_FILE": str(credentials),
+            "TEMP_DIR": str(tmp_path),
+            "CAAS_AWS_ACCESS_KEY_ID": "",
+            "CAAS_AWS_SECRET_ACCESS_KEY": "",
+        },
+    )
+    assert unsafe.returncode != 0
+    assert "mode 0600" in unsafe.stderr
+    assert "FILE_ACCESS" not in unsafe.stderr
+    assert "FILE_SECRET" not in unsafe.stderr
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        ("ROUTE53_AWS_ACCESS_KEY_ID=ONE\n", "missing or empty"),
+        (
+            "ROUTE53_AWS_ACCESS_KEY_ID=ONE\n"
+            "ROUTE53_AWS_ACCESS_KEY_ID=TWO\n"
+            "ROUTE53_AWS_SECRET_ACCESS_KEY=TOPSECRETVALUE\n",
+            "duplicate",
+        ),
+    ],
+)
+def test_caas_runner_rejects_incomplete_or_duplicate_credentials(tmp_path, contents, expected):
+    credentials = tmp_path / "secrets"
+    credentials.write_text(contents)
+    credentials.chmod(0o600)
+    result = run_caas_library(
+        "caas_load_dns_credentials",
+        {
+            "CAAS_DNS_CREDENTIALS_FILE": str(credentials),
+            "TEMP_DIR": str(tmp_path),
+            "CAAS_AWS_ACCESS_KEY_ID": "",
+            "CAAS_AWS_SECRET_ACCESS_KEY": "",
+        },
+    )
+    assert result.returncode != 0
+    assert expected in result.stderr
+    assert "TOPSECRETVALUE" not in result.stderr
+    assert "TOPSECRETVALUE" not in result.stdout
+
+
+def test_caas_runner_validates_zone_base_domain_and_template(tmp_path):
+    base_env = {
+        "TEMP_DIR": str(tmp_path),
+        "CAAS_AWS_ACCESS_KEY_ID": "id",
+        "CAAS_AWS_SECRET_ACCESS_KEY": "secret",
+    }
+    valid = run_caas_library(
+        "caas_validate_inputs\nprintf 'ZONE=%s BASE=%s TEMPLATE=%s\\n' "
+        '"$CAAS_DNS_ZONE" "$CAAS_BASE_DOMAIN" "$CAAS_CLUSTER_TEMPLATE"\n',
+        {
+            **base_env,
+            "CAAS_DNS_ZONE": "example.test.",
+            "CAAS_BASE_DOMAIN": "clusters.example.test.",
+        },
+    )
+    assert valid.returncode == 0, valid.stderr
+    assert "ZONE=example.test BASE=clusters.example.test TEMPLATE=ocp-small" in valid.stdout
+
+    default_base = run_caas_library(
+        "caas_validate_inputs\nprintf 'BASE=%s\\n' \"$CAAS_BASE_DOMAIN\"\n",
+        {**base_env, "CAAS_DNS_ZONE": "zones.example.test"},
+    )
+    assert default_base.returncode == 0, default_base.stderr
+    assert "BASE=zones.example.test" in default_base.stdout
+
+    invalid = run_caas_library(
+        "caas_validate_inputs",
+        {
+            **base_env,
+            "CAAS_DNS_ZONE": "example.test",
+            "CAAS_BASE_DOMAIN": "not-example.test",
+        },
+    )
+    assert invalid.returncode != 0
+    assert "must equal CAAS_DNS_ZONE or be a subdomain" in invalid.stderr
+
+    role_name = run_caas_library(
+        "caas_validate_inputs",
+        {**base_env, "CAAS_CLUSTER_TEMPLATE": "osac.templates.ocp_small"},
+    )
+    assert role_name.returncode != 0
+    assert "published ClusterTemplate" in role_name.stderr
+
+
+def test_caas_runner_waits_for_current_cluster_order_conditions(tmp_path):
+    fixture = tmp_path / "clusterorder.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "metadata": {"name": "order-test"},
+                "status": {
+                    "conditions": [
+                        {"type": "ClusterAvailable", "status": "True"},
+                        {"type": "ManagementPublicationReady", "status": "True"},
+                        {"type": "WorkersReady", "status": "True"},
+                        {"type": "EndpointsReady", "status": "True"},
+                    ]
+                },
+            }
+        )
+    )
+    ready = run_caas_library(
+        """
+caas_cluster_order_json() { cat "$FIXTURE"; }
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+caas_wait_for_conditions
+printf 'READY %s\\n' "$CAAS_CO_NAME"
+""",
+        {"TEMP_DIR": str(tmp_path), "FIXTURE": str(fixture)},
+    )
+    assert ready.returncode == 0, ready.stderr
+    assert "READY order-test" in ready.stdout
+
+    fixture.write_text(
+        json.dumps(
+            {
+                "metadata": {"name": "order-test"},
+                "status": {
+                    "conditions": [
+                        {"type": "ClusterAvailable", "status": "True"},
+                        {"type": "ManagementPublicationReady", "status": "True"},
+                        {"type": "WorkersReady", "status": "False"},
+                        {"type": "EndpointsReady", "status": "True"},
+                    ]
+                },
+            }
+        )
+    )
+    pending = run_caas_library(
+        """
+caas_cluster_order_json() { cat "$FIXTURE"; }
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+caas_wait_for_conditions
+""",
+        {"TEMP_DIR": str(tmp_path), "FIXTURE": str(fixture)},
+    )
+    assert pending.returncode != 0
+    assert "ClusterAvailable, ManagementPublicationReady, WorkersReady, and EndpointsReady" in pending.stderr
+
+
+def test_caas_runner_finds_the_worker_bmi_from_cluster_order_status(tmp_path):
+    result = run_caas_library(
+        """
+caas_cluster_order_json() {
+    printf '{"status":{"workers":[{"instance":{"id":"bmi-1"}}]}}'
+}
+caas_cli() {
+    printf '{"id":"bmi-1","status":{"state":"BARE_METAL_INSTANCE_STATE_RUNNING","network_attachment_statuses":[{"interface":"data-0","ip_address":"10.200.0.2"}]}}'
+}
+CAAS_CO_NAME=order-test
+caas_worker_json
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stderr
+    workers = json.loads(result.stdout)
+    assert workers[0]["id"] == "bmi-1"
+    assert workers[0]["status"]["network_attachment_statuses"][0]["ip_address"] == "10.200.0.2"
+
+
+def test_caas_runner_derives_endpoint_and_dns_identities(tmp_path):
+    result = run_caas_library(
+        """
+caas_journal_write() { :; }
+caas_cluster_order_json() {
+    printf '{"status":{"apiEndpoint":"192.168.184.240","apiURL":"https://api.hc-1.clusters.example.test:6443","apiDNSHostedClusterName":"hc-1","ingressDNSHostedClusterName":"hc-1","ingressDNSBaseDomain":"clusters.example.test"}}'
+}
+caas_automatic_external_ip() {
+    if [[ "$1" == api ]]; then
+        printf '{"status":{"address":"198.18.0.2"}}'
+    else
+        printf '{"status":{"address":"198.18.0.3"}}'
+    fi
+}
+CAAS_BASE_DOMAIN=clusters.example.test
+caas_assert_endpoints >/dev/null
+printf '%s|%s|%s|%s|%s|%s|%s\\n' \
+    "$CAAS_API_HOST" "$CAAS_API_PORT" "$CAAS_API_IP" "$CAAS_API_INT_HOST" \
+    "$CAAS_INGRESS_IP" "$CAAS_INGRESS_WILDCARD" "$CAAS_CO_NAME"
+""",
+        {"TEMP_DIR": str(tmp_path), "CAAS_CO_NAME": "order-test"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        "api.hc-1.clusters.example.test|6443|198.18.0.2|api-int.hc-1.clusters.example.test|"
+        "198.18.0.3|*.apps.hc-1.clusters.example.test|order-test"
+    ) in result.stdout
+
+
+def test_caas_runner_derives_the_hosted_control_plane_namespace(tmp_path):
+    resolved = run_caas_library(
+        """
+caas_cluster_order_json() {
+    printf '{"status":{"clusterReference":{"namespace":"osac-caas-ci-order-test","hostedClusterName":"order-test"}}}'
+}
+caas_hcp_namespace
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    assert resolved.stdout.strip() == "osac-caas-ci-order-test-order-test"
+
+    missing = run_caas_library(
+        """
+caas_cluster_order_json() {
+    printf '{"status":{"clusterReference":{"namespace":"osac-caas-ci-order-test"}}}'
+}
+caas_hcp_namespace
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert missing.returncode != 0
+
+
+def test_caas_runner_requires_exact_dns_answers(tmp_path):
+    output = run_caas_library(
+        """
+dig() {
+    case "$*" in
+        *" A api.example.test"*) printf '198.18.0.20\\n198.18.0.10\\n198.18.0.10\\n' ;;
+    esac
+}
+caas_probe_resolve api.example.test
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert output.returncode == 0, output.stderr
+    assert output.stdout.splitlines() == ["198.18.0.10", "198.18.0.20"]
+
+    exact = run_caas_library(
+        """
+caas_probe_resolve() { printf '198.18.0.10\\n'; }
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+caas_wait_for_public_dns api.example.test 198.18.0.10
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert exact.returncode == 0, exact.stderr
+    assert "resolves api.example.test to 198.18.0.10" in exact.stdout
+
+    extra = run_caas_library(
+        """
+caas_probe_resolve() { printf '198.18.0.10\\n198.18.0.20\\n'; }
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+caas_wait_for_public_dns api.example.test 198.18.0.10
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert extra.returncode != 0
+    assert "exclusively" in extra.stderr
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (
+            ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n"
+            ";; flags: qr aa; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 0\n",
+            "ABSENT",
+        ),
+        (
+            ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+            ";; flags: qr aa; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0\n",
+            "ABSENT",
+        ),
+        (
+            ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+            ";; flags: qr aa; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n"
+            ";; ANSWER SECTION:\napi.example.test. 60 IN A 198.18.0.10\n\n",
+            "NOT_ABSENT",
+        ),
+        (
+            ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n"
+            ";; flags: qr aa; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0\n",
+            "NOT_ABSENT",
+        ),
+        (
+            ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n"
+            ";; flags: qr rd; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0\n",
+            "NOT_ABSENT",
+        ),
+    ],
+)
+def test_caas_runner_distinguishes_authoritative_absence_from_query_failure(
+    tmp_path, response, expected
+):
+    response_file = tmp_path / "dig-response.txt"
+    response_file.write_text(response)
+    result = run_caas_library(
+        """
+dig() { cat "$DIG_RESPONSE_FILE"; }
+if caas_authoritative_dns_absent ns.example.test api.example.test; then
+    printf 'ABSENT\\n'
+else
+    printf 'NOT_ABSENT\\n'
+fi
+""",
+        {"DIG_RESPONSE_FILE": str(response_file), "TEMP_DIR": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_caas_runner_rejects_dns_withdrawal_on_query_failure(tmp_path):
+    result = run_caas_library(
+        """
+dig() { return 1; }
+CAAS_DNS_ZONE=example.test
+CAAS_API_HOST=api.hc.example.test
+CAAS_API_INT_HOST=api-int.hc.example.test
+CAAS_INGRESS_WILDCARD='*.apps.hc.example.test'
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+if caas_assert_dns_withdrawn; then
+    printf 'WITHDRAWN\\n'
+else
+    printf 'FAILED\\n'
+fi
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "FAILED"
+
+
+def test_caas_runner_journals_dns_identities_and_loads_older_journals(tmp_path):
+    journal_dir = tmp_path / "run"
+    journal_dir.mkdir()
+    env = {
+        "TEMP_DIR": str(tmp_path),
+        "VLAN_E2E_RUN_DIR": str(journal_dir),
+        "OSAC_CAAS_RUN_ID": "dns-journal",
+        "OSAC_CAAS_RUN_LABEL": "dnsjournal",
+    }
+    written = run_caas_library(
+        """
+CAAS_API_HOST=api.hc.example.test
+CAAS_API_INT_HOST=api-int.hc.example.test
+CAAS_INGRESS_WILDCARD='*.apps.hc.example.test'
+CAAS_DNS_ZONE=example.test
+CAAS_API_PORT=6443
+CAAS_API_IP=198.18.0.10
+CAAS_INGRESS_IP=198.18.0.11
+CAAS_ROUTE_HOST=web.apps.hc.example.test
+caas_journal_write
+""",
+        env,
+    )
+    assert written.returncode == 0, written.stderr
+    journal = journal_dir / "dns-journal.json"
+    data = json.loads(journal.read_text())
+    assert data["dns"]["zone"] == "example.test"
+    assert data["endpoints"]["api_int_host"] == "api-int.hc.example.test"
+    assert data["endpoints"]["ingress_wildcard"] == "*.apps.hc.example.test"
+
+    withdrawn = run_caas_library(
+        f"""
+dig() {{
+    case "$*" in
+        *" NS "*) printf 'ns1.example.test.\\nns2.example.test.\\n' ;;
+        *) printf ';; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\\n;; flags: qr aa; QUERY: 1, ANSWER: 0\\n' ;;
+    esac
+}}
+caas_journal_load {shlex.quote(str(journal))}
+CAAS_ENDPOINT_WAIT_ATTEMPTS=1
+CAAS_ENDPOINT_WAIT_DELAY=0
+printf 'ZONE=%s WILDCARD=%s\\n' "$CAAS_DNS_ZONE" "$CAAS_INGRESS_WILDCARD"
+caas_assert_dns_withdrawn
+printf 'WITHDRAWN\\n'
+""",
+        {"TEMP_DIR": str(tmp_path), "VLAN_E2E_RUN_DIR": str(journal_dir)},
+    )
+    assert withdrawn.returncode == 0, withdrawn.stderr
+    assert "ZONE=example.test WILDCARD=*.apps.hc.example.test" in withdrawn.stdout
+    assert "WITHDRAWN" in withdrawn.stdout
+
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "prefix": "agentless-caas-old",
+                "run_label": "old",
+                "tenant": "osac-caas-ci",
+                "namespace": "osac-caas-ci",
+                "inputs": {"catalog_item": {}},
+                "cluster": {},
+                "guest": {},
+                "worker": {},
+                "endpoints": {"api_host": "api.old.example.test"},
+                "external_ip_pool": {},
+                "cleaned": False,
+                "cleanup_errors": [],
+            }
+        )
+    )
+    loaded = run_caas_library(
+        f"""
+caas_journal_load {shlex.quote(str(legacy))}
+printf 'API=%s ZONE=%s INT=%s WILDCARD=%s\\n' \
+    "$CAAS_API_HOST" "$CAAS_DNS_ZONE" "$CAAS_API_INT_HOST" "$CAAS_INGRESS_WILDCARD"
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert loaded.returncode == 0, loaded.stderr
+    assert "API=api.old.example.test ZONE= INT= WILDCARD=" in loaded.stdout
+
+
+def test_caas_runner_sanitizes_evidence_to_allowlisted_fields(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    result = run_caas_library(
+        """
+caas_cluster_json() {
+    printf '[{"id":"cluster-1","metadata":{"name":"c1","tenant":"t1","annotations":{"secret":"FULL_PAYLOAD_MARKER"}},"spec":{"pullSecret":"FULL_PAYLOAD_MARKER"},"status":{"state":"CLUSTER_STATE_READY","api_url":"https://api.example.test:6443","conditions":[{"type":"Ready","status":"True","reason":"AsExpected","message":"FULL_PAYLOAD_MARKER"}]}}]'
+}
+caas_cluster_order_json() {
+    printf '{"metadata":{"name":"order-1","annotations":{"secret":"FULL_PAYLOAD_MARKER"}},"spec":{"pullSecret":"FULL_PAYLOAD_MARKER"},"status":{"phase":"Ready","apiEndpoint":"192.168.184.240","apiURL":"https://api.example.test:6443","clusterReference":{"namespace":"ns","hostedClusterName":"hc"},"conditions":[{"type":"EndpointsReady","status":"True","reason":"AsExpected","message":"FULL_PAYLOAD_MARKER"}],"workers":[{"name":"w1","nodeSet":"workers","kind":"BareMetalInstance","phase":"Ready","instance":{"id":"bmi-1"},"agent":{"name":"agent-1"}}]}}'
+}
+caas_worker_json() {
+    printf '[{"id":"bmi-1","metadata":{"name":"bmi-cr","tenant":"t1","annotations":{"secret":"FULL_PAYLOAD_MARKER"}},"spec":{"sshKey":{"id":"FULL_PAYLOAD_MARKER"}},"status":{"state":"BARE_METAL_INSTANCE_STATE_RUNNING","network_attachment_statuses":[{"interface":"data-0","subnet_ref":"subnet-1","ip_address":"10.200.0.2","primary":true}]}}]'
+}
+CAAS_CLUSTER_ID=cluster-1
+CAAS_CO_NAME=order-1
+CAAS_SUBNET_ID=subnet-1
+CAAS_SUBNET_CIDR=10.200.0.0/20
+CAAS_POOL_CIDR=198.18.0.0/24
+CAAS_DNS_ZONE=example.test
+CAAS_API_HOST=api.example.test
+CAAS_API_INT_HOST=api-int.example.test
+CAAS_API_PORT=6443
+CAAS_API_IP=198.18.0.2
+CAAS_INGRESS_IP=198.18.0.3
+CAAS_INGRESS_WILDCARD='*.apps.example.test'
+CAAS_ROUTE_HOST=web.apps.example.test
+CAAS_WORKER_BMI_ID=bmi-1
+CAAS_WORKER_IP=10.200.0.2
+caas_write_evidence passed
+""",
+        {"TEMP_DIR": str(tmp_path), "VLAN_E2E_RUN_DIR": str(run_dir)},
+    )
+    assert result.returncode == 0, result.stderr
+    evidence = (run_dir / "caas.json").read_text()
+    assert "FULL_PAYLOAD_MARKER" not in evidence
+    data = json.loads(evidence)
+    assert data["status"] == "passed"
+    assert data["endpoints"]["api_host"] == "api.example.test"
+    assert data["cluster"][0]["state"] == "CLUSTER_STATE_READY"
+    assert data["cluster_order"]["workers"][0]["instance_id"] == "bmi-1"
+    assert data["workers"][0]["network_attachments"][0]["ip_address"] == "10.200.0.2"
+
+
+def test_caas_guest_route_host_fits_a_maximum_run_prefix(tmp_path):
+    manifest = tmp_path / "manifest.yaml"
+    result = run_caas_library(
+        """
+caas_journal_write() { return 0; }
+info() { :; }
+caas_guest() {
+  case "$*" in
+    "get namespace "*)
+      return 1
+      ;;
+    "create namespace "*)
+      return 0
+      ;;
+    "apply -f -")
+      cat > "$MANIFEST"
+      return 0
+      ;;
+    *"rollout status "*)
+      return 0
+      ;;
+    *"get route web "*)
+      printf 'web-%s-app.%s\n' "$CAAS_PREFIX" "$ROUTE_DOMAIN"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+caas_create_guest_route
+printf 'route=%s\n' "$CAAS_ROUTE_HOST"
+printf 'namespace=%s\n' "$CAAS_GUEST_NAMESPACE"
+""",
+        {
+            "TEMP_DIR": str(tmp_path),
+            "MANIFEST": str(manifest),
+            "ROUTE_DOMAIN": "apps.order-12345678901234.ecoeng-osac-ci.devcluster.openshift.com",
+            "OSAC_CAAS_RUN_LABEL": "a" * 21,
+            "CAAS_APP_IMAGE": "busybox:1.36.1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    route = result.stdout.splitlines()[0].removeprefix("route=")
+    assert len(route.split(".", 1)[0]) <= 63, route
+    assert route.startswith("web-agentless-caas-" + "a" * 21 + "-app.")
+    text = manifest.read_text()
+    assert "kind: Route" in text
+    assert "  name: web\n" in text
+    assert "  namespace: agentless-caas-" + "a" * 21 + "-app\n" in text
+
+
+def test_caas_ingress_ca_uses_the_guest_cluster_root_ca(tmp_path):
+    api_ca = tmp_path / "api-ca.pem"
+    api_ca.write_text("guest-cluster-root-ca\n")
+    result = run_caas_library(
+        """
+CAAS_API_CA_FILE="$API_CA"
+caas_guest() {
+  echo "unexpected guest CA lookup" >&2
+  return 1
+}
+if caas_fetch_ingress_ca; then
+  printf 'path=%s\n' "$CAAS_INGRESS_CA_FILE"
+else
+  exit 1
+fi
+""",
+        {
+            "TEMP_DIR": str(tmp_path),
+            "API_CA": str(api_ca),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    ingress_ca = tmp_path / "caas-ingress-ca.pem"
+    assert result.stdout.strip() == f"path={ingress_ca}"
+    assert ingress_ca.read_text() == api_ca.read_text()
+    assert (ingress_ca.stat().st_mode & 0o777) == 0o600
+
+
+
+def test_caas_runner_keeps_worker_networking_under_production_control() -> None:
+    runner = CAAS_RUNNER.read_text()
+
+    for forbidden in (
+        "caas_prepare_worker_network",
+        "caas_worker_netns",
+        "caas_worker_ssh",
+        "/etc/ovnk/default_bridge",
+        "nodeip-configuration",
     ):
         assert forbidden not in runner
 
