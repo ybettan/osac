@@ -8883,7 +8883,7 @@ if [[ -n "$EXISTING_OSAC_RELEASE" ]]; then
             <<<"$PREVIOUS_DEPLOYMENT_SETTINGS" >/dev/null \
             || die "The existing OSAC release in ${OSAC_NAMESPACE} is not a CaaS lab (CaaS disabled, provider networking disabled, or no guest VIP range); refusing to convert it in place. Install into a fresh lab or uninstall it first."
     fi
-    if [[ "$OSAC_INSTALL_MODE" == auto ]] \
+    if [[ "$OSAC_INSTALL_MODE" == auto && -z "$VLAN_E2E_EXTRA_VALUES_FILE" ]] \
         && [[ "$(jq -cS . <<<"$PREVIOUS_DEPLOYMENT_SETTINGS")" == "$EXPECTED_DEPLOYMENT_SETTINGS" ]]; then
         OSAC_DEPLOYMENT_NEEDED=false
         info "The existing OSAC release already matches the implementation-branch deployment settings."
