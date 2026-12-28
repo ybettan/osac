@@ -640,12 +640,14 @@ caas_route_external_ip_pool() {
         [[ "$(wc -l <<<"$current")" == 1 && "$current" == *" via ${CAAS_PROBE_NODE_ADDRESS} "* \
             && "$current" == *" dev ${CAAS_PROBE_CLIENT_INTERFACE}"* ]] \
             || die "Refusing to replace the unexpected route for ${CAAS_POOL_CIDR}: ${current}"
-        return 0
+    else
+        caas_probe_client ip route add "$CAAS_POOL_CIDR" \
+            via "$CAAS_PROBE_NODE_ADDRESS" dev "$CAAS_PROBE_CLIENT_INTERFACE" \
+            || die "Could not route the ExternalIPPool ${CAAS_POOL_CIDR} to the fabric network node"
+        info "The upstream router routes ${CAAS_POOL_CIDR} through the fabric network node."
     fi
-    caas_probe_client ip route add "$CAAS_POOL_CIDR" \
-        via "$CAAS_PROBE_NODE_ADDRESS" dev "$CAAS_PROBE_CLIENT_INTERFACE" \
-        || die "Could not route the ExternalIPPool ${CAAS_POOL_CIDR} to the fabric network node"
-    info "The upstream router routes ${CAAS_POOL_CIDR} through the fabric network node."
+    caas_preflight_ensure_host_client_snat "$CAAS_POOL_CIDR" \
+        || die "Could not translate lab-edge host client traffic for ${CAAS_POOL_CIDR}"
 }
 
 caas_probe_resolve() {
@@ -814,6 +816,8 @@ caas_wait_for_cluster() {
         if ((attempt % 10 == 0)); then
             info "Cluster ${CAAS_CLUSTER_ID} is ${state:-unknown}; waiting."
         fi
+        caas_maintain_tenant_management_path \
+            || die "Could not maintain the CaaS tenant management path"
         sleep "$CAAS_CLUSTER_WAIT_DELAY"
     done
     printf 'ERROR: timed out after %s attempts waiting for Cluster %s to reach READY\n' \
@@ -825,6 +829,114 @@ caas_cluster_order_json() {
     oc get clusterorders -n "$NETWORKING_NAMESPACE" \
         -l "osac.openshift.io/clusterorder-uuid=${CAAS_CLUSTER_ID}" -o json \
         | jq -e 'if (.items | length) == 1 then .items[0] else empty end'
+}
+
+caas_publish_management_route_hosts() {
+    local state_file="${CAAS_ASSISTED_EDGE_STATE_DIR:-}/caas-assisted-edge.state.json"
+    [[ -f "$state_file" ]] || return 0
+    local co_json hosted_namespace hosted_cluster_name hc_json host
+    local hcp_namespace routes_json route_host
+    co_json="$(caas_cluster_order_json 2>/dev/null)" || return 0
+    hosted_namespace="$(jq -r '.status.clusterReference.namespace // ""' <<<"$co_json")"
+    hosted_cluster_name="$(jq -r '.status.clusterReference.hostedClusterName // ""' <<<"$co_json")"
+    [[ -n "$hosted_namespace" && -n "$hosted_cluster_name" ]] || return 0
+    hc_json="$(oc get hostedcluster "$hosted_cluster_name" -n "$hosted_namespace" \
+        -o json 2>/dev/null)" || return 0
+    host="$(jq -r '.status.ignitionEndpoint // ""' <<<"$hc_json")"
+    if [[ -n "$host" ]]; then
+        caas_assisted_service_publish_hub_host "$host" || return 1
+    fi
+    hcp_namespace="${hosted_namespace}-${hosted_cluster_name}"
+    routes_json="$(oc get routes -n "$hcp_namespace" -o json 2>/dev/null)" || return 0
+    while IFS= read -r route_host; do
+        [[ -n "$route_host" ]] || continue
+        caas_assisted_service_publish_hub_host "$route_host" || return 1
+    done < <(jq -r '
+      [.items[]? | select(
+         ((.spec.host // "") | length > 0)
+         and any(.status.ingress[]?;
+           any(.conditions[]?; .type == "Admitted" and .status == "True"))
+      ) | .spec.host] | unique | .[]' <<<"$routes_json")
+}
+
+caas_ensure_tenant_dhcp_dns() {
+    local state_file="${CAAS_ASSISTED_EDGE_STATE_DIR:-}/caas-assisted-edge.state.json"
+    [[ -f "$state_file" ]] || return 0
+    [[ -n "${CAAS_SUBNET_ID:-}" ]] || return 0
+    local attempt
+    for ((attempt = 1; attempt <= 5; attempt++)); do
+        if caas_preflight_ensure_tenant_dhcp_dns "$CAAS_SUBNET_ID" "$FABRIC_DNS_SERVER"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+caas_ensure_hub_api_hairpin() {
+    local co_json api_endpoint api_ip
+    co_json="$(caas_cluster_order_json 2>/dev/null)" || return 0
+    api_endpoint="$(jq -r '.status.apiEndpoint // ""' <<<"$co_json")"
+    [[ "$api_endpoint" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 0
+    api_ip="$(caas_automatic_external_ip api 2>/dev/null \
+        | jq -r '.status.address // ""' 2>/dev/null)" || return 0
+    [[ "$api_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 0
+    caas_preflight_ensure_hub_external_ip_hairpin "$api_ip" "$api_endpoint"
+}
+
+caas_ingress_endpoint_values() {
+    local co_json ingress_target
+    co_json="$(caas_cluster_order_json 2>/dev/null)" || return 0
+    ingress_target="$(jq -r '.status.ingressEndpoint // ""' <<<"$co_json")"
+    [[ "$ingress_target" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 0
+    printf '%s\n' "$ingress_target"
+    caas_automatic_external_ip ingress 2>/dev/null \
+        | jq -r '.status.address // ""' 2>/dev/null
+}
+
+caas_ensure_hub_ingress_hairpin() {
+    local state_file="${CAAS_ASSISTED_EDGE_STATE_DIR:-}/caas-assisted-edge.state.json"
+    local values ingress_target ingress_ip host_interface
+    values="$(caas_ingress_endpoint_values)" || return 0
+    ingress_target="$(sed -n '1p' <<<"$values")"
+    ingress_ip="$(sed -n '2p' <<<"$values")"
+    [[ -n "$ingress_target" && "$ingress_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+        || return 0
+    host_interface="$(jq -r '.host_interface // ""' "$state_file" 2>/dev/null)" \
+        || return 1
+    [[ -n "$host_interface" ]] || return 1
+    caas_preflight_ensure_hub_ingress_hairpin "$ingress_ip" "$host_interface"
+}
+
+caas_ensure_tenant_ingress_hairpin() {
+    local values ingress_target ingress_ip gateway_ip subnet_json
+    values="$(caas_ingress_endpoint_values)" || return 0
+    ingress_target="$(sed -n '1p' <<<"$values")"
+    ingress_ip="$(sed -n '2p' <<<"$values")"
+    [[ -n "$ingress_target" && "$ingress_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+        || return 0
+    [[ -n "${CAAS_SUBNET_ID:-}" && -n "${CAAS_SUBNET_CIDR:-}" ]] || return 1
+    subnet_json="${caas_subnet_json:-}"
+    [[ -n "$subnet_json" ]] \
+        || subnet_json="$(caas_subnet_cr_json "$CAAS_SUBNET_ID" 2>/dev/null)" \
+        || return 1
+    gateway_ip="$(jq -r '.status.ipam.gatewayIpv4 // ""' <<<"$subnet_json")"
+    [[ "$gateway_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    caas_preflight_ensure_tenant_ingress_hairpin \
+        "$CAAS_SUBNET_ID" "$ingress_target" "$gateway_ip" "$CAAS_SUBNET_CIDR"
+}
+
+caas_maintain_tenant_management_path() {
+    caas_ensure_tenant_dhcp_dns \
+        || { printf 'ERROR: could not advertise the CaaS tenant DNS resolver over DHCP\n' >&2; return 1; }
+    caas_ensure_hub_api_hairpin \
+        || { printf 'ERROR: could not configure the hub-to-guest API hairpin\n' >&2; return 1; }
+    caas_ensure_hub_ingress_hairpin \
+        || { printf 'ERROR: could not configure the hub-to-guest ingress hairpin\n' >&2; return 1; }
+    caas_ensure_tenant_ingress_hairpin \
+        || { printf 'ERROR: could not configure the tenant-to-guest ingress hairpin\n' >&2; return 1; }
+    caas_publish_management_route_hosts \
+        || { printf 'ERROR: could not publish the hosted cluster management endpoint through the CaaS tenant edge\n' >&2; return 1; }
 }
 
 caas_wait_for_cluster_order() {
@@ -866,6 +978,8 @@ caas_wait_for_conditions() {
         if ((attempt % 8 == 0)); then
             info "ClusterOrder ${co_name} conditions are not complete yet; waiting."
         fi
+        caas_maintain_tenant_management_path \
+            || die "Could not maintain the CaaS tenant management path"
         sleep "$CAAS_ENDPOINT_WAIT_DELAY"
     done
     printf 'ERROR: ClusterOrder %s did not report ClusterAvailable, ManagementPublicationReady, WorkersReady, and EndpointsReady\n' \
@@ -941,6 +1055,8 @@ PY
                     ;;
             esac
         fi
+        caas_maintain_tenant_management_path \
+            || die "Could not maintain the CaaS tenant management path"
         sleep "$CAAS_WORKER_WAIT_DELAY"
     done
     printf 'ERROR: the Cluster worker did not report a fabric address inside %s\n' "$physical" >&2
@@ -1259,6 +1375,34 @@ caas_assert_external_paths() {
 }
 
 # --- Deletion and cleanup --------------------------------------------------------
+caas_publish_cluster_teardown_hosts() {
+    local routes_json host
+    routes_json="$(oc get routes -n multicluster-engine -o json 2>/dev/null)" || return 0
+    while IFS= read -r host; do
+        [[ -n "$host" ]] || continue
+        caas_assisted_service_publish_hub_host "$host" || return 1
+    done < <(jq -r '
+      [.items[]?
+       | select(.metadata.name == "assisted-service" or .metadata.name == "assisted-image-service")
+       | select((.spec.host // "") | length > 0)
+       | select(any(.status.ingress[]?;
+           any(.conditions[]?; .type == "Admitted" and .status == "True")))
+       | .spec.host] | unique | .[]' <<<"$routes_json")
+}
+
+caas_prepare_cluster_teardown_bridge() {
+    local co_json api_endpoint
+    caas_capture_dns_identities
+    caas_publish_cluster_teardown_hosts || return 1
+    co_json="$(caas_cluster_order_json 2>/dev/null)" || return 0
+    api_endpoint="$(jq -r '.status.apiEndpoint // ""' <<<"$co_json")"
+    [[ -n "$api_endpoint" ]] || return 0
+    [[ -n "${CAAS_SUBNET_ID:-}" && -n "${CAAS_API_HOST:-}" \
+        && -n "${CAAS_API_INT_HOST:-}" && -n "${CAAS_API_IP:-}" ]] || return 1
+    caas_preflight_ensure_tenant_api_bridge "$CAAS_SUBNET_ID" "$CAAS_API_IP" \
+        "$CAAS_API_HOST" "$CAAS_API_INT_HOST" "$api_endpoint" "${CAAS_API_PORT:-6443}"
+}
+
 caas_delete_cluster() {
     local objects name tenant co_json
     [[ -n "$CAAS_CLUSTER_ID" ]] || return 0
@@ -1283,6 +1427,8 @@ caas_delete_cluster() {
     }
     info "Deleting Cluster ${CAAS_CLUSTER_ID} (${name}) through Fulfillment..."
     caas_capture_dns_identities
+    caas_prepare_cluster_teardown_bridge \
+        || { printf 'ERROR: could not prepare the CaaS teardown API bridge\n' >&2; return 1; }
     if [[ -z "$CAAS_WORKER_BMI_ID" ]] \
         && co_json="$(caas_cluster_order_json 2>/dev/null)"; then
         CAAS_WORKER_BMI_ID="$(jq -r \
@@ -1293,7 +1439,11 @@ caas_delete_cluster() {
         printf 'ERROR: could not delete Cluster %s\n' "$CAAS_CLUSTER_ID" >&2
         return 1
     }
-    caas_wait_for_cluster_removal
+    caas_wait_for_cluster_removal || return 1
+    if [[ -n "${CAAS_SUBNET_ID:-}" ]]; then
+        caas_preflight_cleanup_tenant_api_bridge "$CAAS_SUBNET_ID" \
+            || printf 'WARNING: could not clean up the CaaS teardown API bridge\n' >&2
+    fi
 }
 
 caas_wait_for_cluster_removal() {

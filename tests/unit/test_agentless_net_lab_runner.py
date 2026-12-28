@@ -1148,7 +1148,7 @@ jq -e '.switches[0].switchd_reserved_vlan_output == "resv_vlan_range = 3725-3999
 
 
 def test_run_evidence_is_retained_after_failed_suite(tmp_path):
-    helpers = function_block("write_run_evidence", "vlan_infra_init")
+    helpers = function_block("write_run_evidence", "bmaas_host_state_file")
     run_dir = tmp_path / "evidence"
     run_dir.mkdir(mode=0o700)
     repo_root = str(REPO_ROOT)
@@ -2707,29 +2707,52 @@ def test_bmaas_upgrade_syncs_aap_before_template_publication() -> None:
     assert aap_sync.index("configure_aap_execution_environment") < upgrade
 
 
-def test_bmaas_host_setup_uses_valid_bridge_names_and_recovers_ci_inventory() -> None:
-    helper_start = INFRA_SOURCE.index("\nbmaas_prepare_hosts() {")
-    helper_end = INFRA_SOURCE.index("\nbmaas_configure_host_ports() {", helper_start)
-    helper = INFRA_SOURCE[helper_start:helper_end]
+def test_bmaas_host_setup_uses_valid_bridge_names_and_single_nic_fixture() -> None:
+    prepare_start = INFRA_SOURCE.index("\nbmaas_prepare_hosts() {")
+    prepare_end = INFRA_SOURCE.index("\nbmaas_provisioning_vlan_id() {", prepare_start)
+    prepare = INFRA_SOURCE[prepare_start:prepare_end]
+    register_start = INFRA_SOURCE.index("\nbmaas_register_prepared_host() {")
+    register_end = INFRA_SOURCE.index("\nassert_fabric_isolation() {", register_start)
+    register = INFRA_SOURCE[register_start:register_end]
+    create_start = INFRA_SOURCE.index("\nbmaas_create_virtual_bmh() {")
+    create_end = INFRA_SOURCE.index("\n# Normalize a carried-over virtual BMH", create_start)
+    create = INFRA_SOURCE[create_start:create_end]
 
-    assert 'bridge="br-bmaas-l1"' in helper
-    assert 'bridge="br-bmaas-l2"' not in helper
-    assert 'elif [[ -f "$inventory_file" ]]' in helper
-    assert "Adopting one BareMetalHost from the existing BMaaS CI inventory." in helper
-    assert 'bash "$setup_script" 9>&-' in helper
-    assert 'ip -d link show "$host_link"' in helper
-    assert '"link-netns ${switch}"' in helper
-    assert 'sudo ip link del "$host_link"' in helper
-    assert 'SUSHY_PORT="$SUSHY_PORT"' in helper
-    assert helper.index('python3 - "$state_file" "$bmh_name"') < helper.index(
-        'virsh domiflist "$bmh_name"'
+    assert 'bridge="br-bmaas-l1"' in prepare
+    assert 'bridge="br-bmaas-l2"' not in prepare
+    assert "osac-test-infra" not in prepare
+    assert "setup-virtual-bmh.sh" not in prepare
+    assert 'ip -d link show "$host_link"' in prepare
+    assert '"link-netns ${switch}"' in prepare
+    assert 'sudo ip link del "$host_link"' in prepare
+    assert "bmaas_create_virtual_bmh" in prepare
+    assert "bmaas_normalize_host_nic" in prepare
+    assert "ensure_bmaas_bmh_bmc" not in prepare
+    assert "virsh attach-interface" not in prepare
+    assert 'ensure_bmaas_sushy_emulator' in register
+    assert register.index("bmaas_assert_provisioning_path") < register.index(
+        "ensure_bmaas_sushy_emulator"
     )
-    assert helper.index("ensure_bmaas_sushy_emulator") < helper.index(
-        'ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"'
+    assert register.index("ensure_bmaas_sushy_emulator") < register.index(
+        'virsh start "$bmh_name"'
     )
-    assert helper.index('ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"') < helper.index(
+    assert register.index('virsh start "$bmh_name"') < register.index(
         "inspect.metal3.io="
     )
+    assert register.index("ensure_bmaas_sushy_emulator") < register.index(
+        "ensure_bmaas_bmh_bmc"
+    )
+    assert register.index('ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"') < register.index(
+        "inspect.metal3.io="
+    )
+    assert "interface type='bridge'" in create
+    assert create.count("<interface type=") == 1
+    assert "<source bridge='${bridge}'/>" in create
+    assert "osac-test-infra" not in create
+    assert "qemu-img create -f qcow2" in create
+    assert "OVMF_CODE.secboot.fd" in create
+    assert "<loader readonly='yes' secure='yes' type='pflash'>" in create
+    assert "<nvram>${vars_path}</nvram>" in create
 
 
 def test_bmaas_redfish_endpoint_uses_shared_fabric_address(tmp_path: Path) -> None:
@@ -3121,19 +3144,18 @@ bmaas_wire_host_link_to_switch_guest clab-agentless-net-lab-leaf-2 swp5
 
 
 def test_bmaas_host_bridge_traffic_bypasses_the_host_forward_drop() -> None:
-    helper = INFRA_SOURCE[
-        INFRA_SOURCE.index("\nbmaas_prepare_hosts() {") : INFRA_SOURCE.index(
-            "\nbmaas_configure_host_ports() {"
-        )
-    ]
+    prepare_start = INFRA_SOURCE.index("\nbmaas_prepare_hosts() {")
+    prepare_end = INFRA_SOURCE.index("\nbmaas_provisioning_vlan_id() {", prepare_start)
+    helper = INFRA_SOURCE[prepare_start:prepare_end]
 
     assert "net.bridge.bridge-nf-call-iptables" in helper
     assert "-m physdev --physdev-is-bridged" in helper
     assert "iptables -C FORWARD" in helper
     assert "iptables -I FORWARD 1" in helper
     assert "for direction in --physdev-in --physdev-out" in helper
-    # The allow rules must exist before the guest NIC can carry traffic.
-    assert helper.index("iptables -I FORWARD 1") < helper.index("virsh attach-interface")
+    # The allow rules must exist before any virtual host NIC carries traffic.
+    assert helper.index("iptables -I FORWARD 1") < helper.index("bmaas_create_virtual_bmh")
+    assert helper.index("iptables -I FORWARD 1") < helper.index("bmaas_normalize_host_nic")
 
 
 def test_bmaas_switch_ports_are_ready_before_host_inspection() -> None:
@@ -3148,6 +3170,9 @@ def test_bmaas_switch_ports_are_ready_before_host_inspection() -> None:
     task = playbook[0]["tasks"][0]
 
     assert up.index("bmaas_configure_host_ports") < up.index("bmaas_prepare_hosts")
+    assert up.index("ensure_fabric_isolation") < up.index("bmaas_register_prepared_host")
+    assert up.index("bmaas_register_prepared_host") < up.index("prepare_aap_networking_instance_group")
+    assert "bmaas_activate_ironic" in up
     assert task["ansible.builtin.include_role"]["name"] == "ansible_network.network_runner.switch"
     assert task["ansible.builtin.include_role"]["tasks_from"] == "conf_access_port"
     assert task["vars"]["port_description"] == "OSAC BMaaS provisioning port"
@@ -5451,38 +5476,195 @@ resolve_fabric_network
     assert result.returncode == 0, result.stderr
 
 
-def test_worker_boot_nic_moves_off_management_to_the_isolated_fabric_bridge(tmp_path):
+def test_bmaas_storage_pool_reuses_an_active_pool(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    calls = tmp_path / "virsh-calls"
+    calls = tmp_path / "calls"
+    disk_dir = tmp_path / "disks"
     virsh_script = bin_dir / "virsh"
     virsh_script.write_text(
         "#!/bin/sh\n"
-        'printf "%s\\n" "$*" >> "$CALLS"\n'
+        'printf "virsh %s\\n" "$*" >>"$CALLS"\n'
         'case "$*" in\n'
-        '  "domiflist worker-vm") printf " -           network   test-infra-net-agentless-lab-mgmt   virtio   52:54:00:bb:cc:ab\\n" ;;\n'
-        '  "net-info test-infra-net-agentless-lab-mgmt") printf "Bridge:         br-agentles\\n" ;;\n'
-        '  "domstate worker-vm") printf "shut off\\n" ;;\n'
+        '  "pool-info bmh-test") printf "Name: bmh-test\\nState: running\\n" ;;\n'
+        '  "pool-dumpxml bmh-test") printf "<pool><target><path>%s</path></target></pool>\\n" "$DISK_DIR" ;;\n'
+        '  pool-start*) exit 99 ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    virsh_script.chmod(0o755)
+    helper = function_block("bmaas_vm_storage_pool_name", "bmaas_create_virtual_bmh")
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+MGMT_CLONE_NAME=test
+BMAAS_VM_DISK_DIR={shlex.quote(str(disk_dir))}
+{helper}
+bmaas_ensure_vm_storage_pool
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "DISK_DIR": str(disk_dir),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    lines = calls.read_text().splitlines()
+    assert any(line == "virsh pool-info bmh-test" for line in lines)
+    assert not any(line.startswith("virsh pool-start") for line in lines)
+    assert disk_dir.is_dir()
+
+
+def test_bmaas_normalize_host_nic_moves_boot_nic_and_removes_only_legacy_lab_nic(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    normalized = tmp_path / "normalized"
+    virsh_script = bin_dir / "virsh"
+    virsh_script.write_text(
+        "#!/bin/sh\n"
+        'printf "virsh %s\\n" "$*" >>"$CALLS"\n'
+        'case "$*" in\n'
+        '  "domiflist virtual-bmh-test")\n'
+        '    printf "%s\\n" " Interface   Type     Source           Model    MAC"\n'
+        '    printf "%s\\n" "--------------------------------------------------------------------"\n'
+        '    if [ -f "$NORMALIZED" ]; then\n'
+        '      printf " vnet1       bridge   br-bmaas-l1      virtio   52:54:00:bb:cc:ab\\n"\n'
+        '    else\n'
+        '      printf " vnet528     bridge   br-bmaas-l1      virtio   52:54:00:ba:aa:01\\n"\n'
+        '      printf " vnet529     bridge   br-osac-fabric   virtio   52:54:00:bb:cc:ab\\n"\n'
+        '    fi ;;\n'
+        '  "domstate virtual-bmh-test") printf "shut off\\n" ;;\n'
+        '  detach-interface*) : >"$NORMALIZED" ;;\n'
+        '  attach-interface*) : >"$NORMALIZED" ;;\n'
         '  *) exit 0 ;;\n'
         "esac\n"
     )
     virsh_script.chmod(0o755)
-    helper = function_block("ensure_worker_boot_nic_on_fabric", "bmaas_prepare_hosts")
+    oc_script = bin_dir / "oc"
+    oc_script.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *jsonpath*) printf '52:54:00:bb:cc:ab' ;;\n"
+        '  *"-o json"*) printf \'{"metadata":{},"spec":{"bootMACAddress":"52:54:00:bb:cc:ab"}}\' ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    oc_script.chmod(0o755)
+    helper = function_block("bmaas_normalize_host_nic", "bmaas_prepare_hosts")
     script = f"""
 set -euo pipefail
 die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
 info() {{ :; }}
-MGMT_LIBVIRT_NET=test-infra-net-agentless-lab-mgmt
-FABRIC_BRIDGE=br-osac-fabric
-FABRIC_WORKER_BOOT_MAC=52:54:00:bb:cc:ab
+BMAAS_LEGACY_FABRIC_MAC=52:54:00:ba:aa:01
 {helper}
-ensure_worker_boot_nic_on_fabric worker-vm
+bmaas_normalize_host_nic virtual-bmh-test host-inventory br-bmaas-l1
 """
-    result = run_bash(tmp_path, script, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CALLS": str(calls)})
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "NORMALIZED": str(normalized),
+        },
+    )
     assert result.returncode == 0, result.stderr
-    lines = calls.read_text().splitlines()
-    assert any(line.startswith("detach-interface worker-vm network --mac 52:54:00:bb:cc:ab --config") for line in lines)
-    assert any(line.startswith("attach-interface --domain worker-vm --type bridge --source br-osac-fabric") for line in lines)
+    call_lines = calls.read_text().splitlines()
+    assert any(
+        line.startswith("virsh detach-interface virtual-bmh-test bridge --mac 52:54:00:ba:aa:01")
+        for line in call_lines
+    )
+    assert any(
+        line.startswith("virsh detach-interface virtual-bmh-test bridge --mac 52:54:00:bb:cc:ab")
+        for line in call_lines
+    )
+    assert any(
+        line.startswith(
+            "virsh attach-interface --domain virtual-bmh-test --type bridge --source br-bmaas-l1"
+        )
+        and "52:54:00:bb:cc:ab" in line
+        for line in call_lines
+    )
+
+
+def test_bmaas_provisioning_path_requires_access_port_and_fabric_services(tmp_path):
+    helper = function_block("bmaas_provisioning_vlan_id", "bmaas_register_prepared_host")
+    inventory = tmp_path / "inventory.yml"
+    inventory.write_text(
+        "all:\n"
+        "  vars:\n"
+        "    agentless_net_provisioning_network:\n"
+        "      name: agentless-provisioning\n"
+        "      vlan_id: 1\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_script = bin_dir / "docker"
+    docker_script.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"kill -0"*) exit "${FAKE_DHCP_ALIVE:-0}" ;;\n'
+        '  *"nslookup"*) exit "${FAKE_NSLOOKUP:-0}" ;;\n'
+        '  *"ip route show default dev eth2"*) exit "${FAKE_EGRESS_ROUTE:-0}" ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    docker_script.chmod(0o755)
+    oc_script = bin_dir / "oc"
+    oc_script.write_text("#!/bin/sh\nprintf '10.0.0.1\\n'\n")
+    oc_script.chmod(0o755)
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+CONTAINERLAB_INVENTORY={shlex.quote(str(inventory))}
+CONTAINERLAB_NET_NODE=net-node
+FABRIC_DNS_PID_FILE=/run/dnsmasq.pid
+FABRIC_DNS_SERVER=192.168.184.2
+switch_admin_exec() {{
+    printf '%s\\n' "${{FAKE_VLAN_JSON}}"
+}}
+{helper}
+bmaas_assert_provisioning_path leaf-1 swp5
+"""
+    good = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "FAKE_VLAN_JSON": json.dumps(
+            [
+                {
+                    "ifname": "swp5",
+                    "vlans": [
+                        {"vlan": 1, "flags": ["PVID", "Egress Untagged"]}
+                    ],
+                }
+            ]
+        ),
+    }
+    result = run_bash(tmp_path, script, good)
+    assert result.returncode == 0, result.stderr
+
+    bad_vlan = dict(good)
+    bad_vlan["FAKE_VLAN_JSON"] = json.dumps(
+        [
+            {
+                "ifname": "swp5",
+                "vlans": [{"vlan": 10, "flags": ["PVID", "Egress Untagged"]}],
+            }
+        ]
+    )
+    result = run_bash(tmp_path, script, bad_vlan)
+    assert result.returncode != 0
+    assert "not an access port on the provisioning VLAN 1" in result.stderr
+
+    no_route = dict(good)
+    no_route["FAKE_EGRESS_ROUTE"] = "1"
+    result = run_bash(tmp_path, script, no_route)
+    assert result.returncode != 0
+    assert "no default egress route" in result.stderr
 
 
 def test_fabric_default_vlan_dns_keeps_hub_routes_on_the_fabric_endpoint() -> None:
@@ -5951,3 +6133,1247 @@ resolve_osac_domains
     hub_dns = function_block("ensure_hub_fabric_dns", "ensure_hub_host_api_entry")
     assert "local=/${base_domain}/" in hub_dns
     assert "oc delete pods -n openshift-dns" in hub_dns
+
+
+def test_caas_assisted_service_preflight_blocks_cluster_creation_for_caas_only() -> None:
+    up = function_block("vlan_infra_up", "vlan_infra_prepare_cleanup")
+    assert "caas_assisted_service_access_preflight" in up
+    assert up.index("wait_for_tenant_default_networking") < up.index(
+        "caas_assisted_service_access_preflight"
+    )
+    assert up.index("assert_fabric_isolation") < up.index(
+        "caas_assisted_service_access_preflight"
+    )
+    assert '[[ "${VLAN_E2E_SUITE:-}" == caas' in up
+    assert 'caas_assisted_service_access_preflight \\\n        || die' in up
+    runner = CAAS_RUNNER.read_text()
+    assert runner.index("vlan_infra_up") < runner.index("if ! run_caas_suite; then")
+    assert 'caas_preflight_cleanup_probe "$CAAS_PREFLIGHT_PROBE_STATE_FILE"' in INFRA_SOURCE
+
+
+def test_caas_runner_reasserts_tenant_dhcp_dns_during_waits() -> None:
+    source = (REPO_ROOT / "vlan-e2e-caas.sh").read_text()
+    for function in (
+        "caas_wait_for_cluster",
+        "caas_wait_for_conditions",
+        "caas_wait_for_worker_ip",
+    ):
+        start = source.index(f"\n{function}() {{") + 1
+        end = source.index("\n}\n", start)
+        block = source[start:end]
+        assert "caas_maintain_tenant_management_path" in block
+    maintain = source[source.index("\ncaas_maintain_tenant_management_path() {"):]
+    maintain = maintain[: maintain.index("\n}\n")]
+    assert "caas_ensure_tenant_dhcp_dns" in maintain
+    assert "caas_ensure_hub_api_hairpin" in maintain
+    assert "caas_ensure_hub_ingress_hairpin" in maintain
+    assert "caas_ensure_tenant_ingress_hairpin" in maintain
+    assert "caas_publish_management_route_hosts" in maintain
+    ensure = source[source.index("\ncaas_ensure_tenant_dhcp_dns() {"):]
+    ensure = ensure[: ensure.index("\n}\n")]
+    assert 'caas_preflight_ensure_tenant_dhcp_dns "$CAAS_SUBNET_ID" "$FABRIC_DNS_SERVER"' in ensure
+    assert "for ((attempt = 1; attempt <= 5; attempt++))" in ensure
+
+
+def test_caas_assisted_service_preflight_blocks_and_cleans_after_probe_failure(tmp_path):
+    helper = function_block("caas_assisted_service_access_preflight", "assert_fabric_isolation")
+    events = tmp_path / "events"
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ printf '%s\\n' "$*"; }}
+{helper}
+TEMP_DIR={shlex.quote(str(tmp_path))}
+CAAS_ASSISTED_EDGE_LISTEN_ADDRESS=192.0.2.2
+FABRIC_HUB_ADDRESS=192.168.184.10
+FABRIC_DNS_SERVER=192.168.184.2
+CAAS_PREFLIGHT_PROBE_STATE_FILE=""
+caas_preflight_default_subnet_id() {{ printf 'subnet-1\\n'; }}
+caas_preflight_cleanup_tenant_api_bridge() {{ return 0; }}
+caas_preflight_virtual_network_id() {{ printf 'vn-1\\n'; }}
+caas_preflight_assisted_service_host() {{ printf 'assisted.example.test\\n'; }}
+caas_preflight_nat_gateway_external_ip() {{ printf '198.18.0.1\\n'; }}
+caas_preflight_tenant_host_interface() {{ printf 'osacvn1234h\\n'; }}
+caas_preflight_prepare_ingress_ca() {{ : > "$1"; }}
+caas_preflight_write_edge_state() {{ return 0; }}
+caas_preflight_assert_backend() {{ return 0; }}
+caas_preflight_ensure_edge_proxy() {{ return 0; }}
+caas_preflight_ensure_tenant_dns() {{ return 0; }}
+caas_preflight_ensure_hub_ipv4_forwarding() {{
+    printf 'hub-forwarding\\n' >> {shlex.quote(str(events))}
+    return 0
+}}
+caas_preflight_ensure_tenant_dhcp_dns() {{ return 0; }}
+caas_preflight_run_probe() {{
+    printf '{{}}' >"$1"
+    printf 'probe\\n' >> {shlex.quote(str(events))}
+    return 1
+}}
+caas_preflight_cleanup_probe() {{
+    printf 'cleanup\\n' >> {shlex.quote(str(events))}
+    rm -f "$1"
+    return 0
+}}
+if caas_assisted_service_access_preflight; then
+    exit 20
+fi
+dual_state=$CAAS_PREFLIGHT_PROBE_STATE_FILE
+test ! -e "$dual_state"
+"""
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, result.stderr
+    assert events.read_text().splitlines() == [
+        "hub-forwarding",
+        "probe",
+        "cleanup",
+    ]
+    assert not (tmp_path / "caas-preflight-probe.json").exists()
+
+
+def test_caas_assisted_service_preflight_cleans_after_success_and_cleanup_failure(tmp_path):
+    helper = function_block("caas_assisted_service_access_preflight", "assert_fabric_isolation")
+    events = tmp_path / "events"
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+{helper}
+TEMP_DIR={shlex.quote(str(tmp_path))}
+CAAS_ASSISTED_EDGE_LISTEN_ADDRESS=192.0.2.2
+FABRIC_HUB_ADDRESS=192.168.184.10
+FABRIC_DNS_SERVER=192.168.184.2
+CAAS_PREFLIGHT_PROBE_STATE_FILE=""
+caas_preflight_default_subnet_id() {{ printf 'subnet-1\\n'; }}
+caas_preflight_cleanup_tenant_api_bridge() {{ return 0; }}
+caas_preflight_virtual_network_id() {{ printf 'vn-1\\n'; }}
+caas_preflight_assisted_service_host() {{ printf 'assisted.example.test\\n'; }}
+caas_preflight_nat_gateway_external_ip() {{ printf '198.18.0.1\\n'; }}
+caas_preflight_tenant_host_interface() {{ printf 'osacvn1234h\\n'; }}
+caas_preflight_prepare_ingress_ca() {{ : > "$1"; }}
+caas_preflight_write_edge_state() {{ return 0; }}
+caas_preflight_assert_backend() {{ return 0; }}
+caas_preflight_ensure_edge_proxy() {{ return 0; }}
+caas_preflight_ensure_tenant_dns() {{ return 0; }}
+caas_preflight_ensure_hub_ipv4_forwarding() {{
+    printf 'hub-forwarding\\n' >> {shlex.quote(str(events))}
+    return "${{HUB_FORWARDING_RC:-0}}"
+}}
+caas_preflight_ensure_tenant_dhcp_dns() {{
+    printf 'dhcp-dns\\n' >> {shlex.quote(str(events))}
+    return "${{DHCP_RC:-0}}"
+}}
+caas_preflight_run_probe() {{ printf '{{}}' >"$1"; printf 'probe\\n' >> {shlex.quote(str(events))}; }}
+caas_preflight_cleanup_probe() {{
+    printf 'cleanup\\n' >> {shlex.quote(str(events))}
+    if [[ "${{CLEANUP_RC:-0}}" == 0 ]]; then
+        rm -f "$1"
+    fi
+    return "${{CLEANUP_RC:-0}}"
+}}
+caas_assisted_service_access_preflight
+"""
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, result.stderr
+    assert events.read_text().splitlines() == [
+        "hub-forwarding",
+        "probe",
+        "cleanup",
+        "dhcp-dns",
+    ]
+    assert not (tmp_path / "caas-preflight-probe.json").exists()
+
+    events.unlink()
+    failed = run_bash(
+        tmp_path,
+        script.replace("caas_assisted_service_access_preflight\n", "if caas_assisted_service_access_preflight; then exit 20; fi\n"),
+        {"CLEANUP_RC": "1"},
+    )
+    assert failed.returncode == 0, failed.stderr
+    assert events.read_text().splitlines() == ["hub-forwarding", "probe", "cleanup"]
+    assert (tmp_path / "caas-preflight-probe.json").exists()
+
+    events.unlink()
+    dns_failed = run_bash(
+        tmp_path,
+        script.replace("caas_assisted_service_access_preflight\n", "if caas_assisted_service_access_preflight; then exit 20; fi\n"),
+        {"DHCP_RC": "1"},
+    )
+    assert dns_failed.returncode == 0, dns_failed.stderr
+    assert events.read_text().splitlines() == [
+        "hub-forwarding",
+        "probe",
+        "cleanup",
+        "dhcp-dns",
+    ]
+    assert not (tmp_path / "caas-preflight-probe.json").exists()
+
+    events.unlink()
+    hub_failed = run_bash(
+        tmp_path,
+        script.replace("caas_assisted_service_access_preflight\n", "if caas_assisted_service_access_preflight; then exit 20; fi\n"),
+        {"HUB_FORWARDING_RC": "1"},
+    )
+    assert hub_failed.returncode == 0, hub_failed.stderr
+    assert events.read_text().splitlines() == ["hub-forwarding"]
+    assert not (tmp_path / "caas-preflight-probe.json").exists()
+
+
+def test_caas_preflight_cleanup_detaches_and_restores_port_after_probe_failure(tmp_path):
+    cleanup = (
+        function_block("caas_preflight_probe_state_value", "caas_preflight_log")
+        + "\n"
+        + function_block("caas_preflight_cleanup_probe", "caas_assisted_service_access_preflight")
+    )
+    events = tmp_path / "events"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'printf "docker %s\\n" "$*" >>"$EVENTS"\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    sudo = bin_dir / "sudo"
+    sudo.write_text(
+        "#!/bin/sh\n"
+        'printf "sudo %s\\n" "$*" >>"$EVENTS"\n'
+        "exit 0\n"
+    )
+    sudo.chmod(0o755)
+    state = tmp_path / "probe.json"
+    state.write_text(
+        json.dumps(
+            {
+                "container": "preflight-container",
+                "link": "cp-abc",
+                "api_id": "api-1",
+                "attachment_uid": "attachment-uid-1",
+                "subnet_id": "subnet-1",
+                "mac": "52:54:00:11:22:33",
+            }
+        )
+    )
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+STATE={shlex.quote(str(state))}
+{cleanup}
+caas_preflight_offboard_probe() {{
+    printf 'offboard %s\\n' "$2" >>"$EVENTS"
+    return "${{OFFBOARD_RC:-0}}"
+}}
+caas_preflight_assert_switch_port_restored() {{
+    printf 'port\\n' >>"$EVENTS"
+    return "${{PORT_RC:-0}}"
+}}
+caas_preflight_cleanup_probe "$STATE"
+"""
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "EVENTS": str(events),
+    }
+    result = run_bash(tmp_path, script, env)
+    assert result.returncode == 0, result.stderr
+    lines = events.read_text().splitlines()
+    assert "offboard api-1" in lines
+    assert "port" in lines
+    assert any(line.startswith("docker rm -f preflight-container") for line in lines)
+    assert any(line.startswith("sudo ip link delete dev cp-abc") for line in lines)
+    assert lines.index("offboard api-1") < next(
+        index for index, line in enumerate(lines) if line.startswith("docker rm -f")
+    )
+
+    events.unlink()
+    failed = run_bash(
+        tmp_path,
+        script.replace(
+            'caas_preflight_cleanup_probe "$STATE"\n',
+            'if caas_preflight_cleanup_probe "$STATE"; then exit 20; fi\n',
+        ),
+        {**env, "OFFBOARD_RC": "1", "PORT_RC": "1"},
+    )
+    assert failed.returncode == 0, failed.stderr
+    failed_lines = events.read_text().splitlines()
+    assert "offboard api-1" in failed_lines
+    assert "port" in failed_lines
+    assert any(line.startswith("docker rm -f preflight-container") for line in failed_lines)
+    assert any(line.startswith("sudo ip link delete dev cp-abc") for line in failed_lines)
+
+
+def test_caas_edge_proxy_reuses_matching_config_and_restarts_when_settings_change(tmp_path):
+    helper = function_block("caas_preflight_stop_edge_proxy", "caas_preflight_stop_tenant_dns")
+    state_dir = tmp_path / "edge"
+    state_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sudo_log = tmp_path / "sudo.log"
+    sudo = bin_dir / "sudo"
+    sudo.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >>"$SUDO_LOG"\n'
+        "exit 1\n"
+    )
+    sudo.chmod(0o755)
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\nprintf '12345\\n'\n")
+    docker.chmod(0o755)
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+{helper}
+sleep() {{ :; }}
+bmaas_process_running() {{ kill -0 "$1" 2>/dev/null; }}
+caas_preflight_write_edge_proxy_script() {{
+    printf '#!/usr/bin/env python3\\n' >"$1"
+    chmod 700 "$1"
+}}
+CAAS_ASSISTED_EDGE_STATE_DIR={shlex.quote(str(state_dir))}
+CAAS_ASSISTED_EDGE_PORT=443
+CONTAINERLAB_UPSTREAM_ROUTER=router-container
+{helper}
+proxy_script="$CAAS_ASSISTED_EDGE_STATE_DIR/caas-assisted-edge-proxy.py"
+caas_preflight_write_edge_proxy_script "$proxy_script"
+sha="$(sha256sum "$proxy_script" | awk '{{print $1}}')"
+jq -cn --arg listen_host 192.0.2.2 --arg listen_port 443 \\
+    --arg allow_source 198.18.0.1 --arg allow_sni assisted.example.test \\
+    --arg target_host 192.168.184.10 --arg target_port 443 \\
+    --arg script_sha "$sha" \\
+    '{{listen_host:$listen_host, listen_port:($listen_port|tonumber),
+      allow_source:$allow_source, allow_sni:[$allow_sni],
+      target_host:$target_host, target_port:($target_port|tonumber),
+      script_sha:$script_sha}}' \\
+    >"$CAAS_ASSISTED_EDGE_STATE_DIR/caas-assisted-edge.config.json"
+python3 -c 'import time; time.sleep(30)' "$proxy_script" &
+live_pid=$!
+echo "$live_pid" >"$CAAS_ASSISTED_EDGE_STATE_DIR/caas-assisted-edge.pid"
+sleep 0.2
+caas_preflight_ensure_edge_proxy 192.0.2.2 198.18.0.1 assisted.example.test 192.168.184.10 443
+if caas_preflight_ensure_edge_proxy 192.0.2.2 198.18.0.1 other.example.test 192.168.184.10 443; then
+    kill "$live_pid" 2>/dev/null || true
+    exit 20
+fi
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SUDO_LOG": str(sudo_log),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    invocations = sudo_log.read_text()
+    assert invocations.count("nsenter") == 1
+    assert "other.example.test" in invocations
+
+
+def test_caas_preflight_lease_validation_checks_physical_range(tmp_path):
+    helper = function_block("caas_preflight_validate_lease", "caas_preflight_query_provider_lease")
+    subnet = tmp_path / "subnet.json"
+    subnet.write_text(
+        json.dumps(
+            {
+                "resource": {"spec": {"ipv4Cidr": "10.200.0.0/20"}},
+                "ipam": {
+                    "gateway_ipv4": "10.200.0.1",
+                    "physical_ipv4_cidrs": ["10.200.0.0/21", "10.200.8.0/22"],
+                    "lb_vip_ipv4_cidrs": ["10.200.12.0/22"],
+                },
+            }
+        )
+    )
+    mac = "52:54:00:bb:cc:ab"
+    good = tmp_path / "good.json"
+    good.write_text(
+        json.dumps(
+            {
+                "address": "10.200.0.2",
+                "netmask": "255.255.240.0",
+                "router": "10.200.0.1",
+                "dns": "192.168.184.2",
+                "mac": mac,
+            }
+        )
+    )
+    bad = tmp_path / "bad.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "address": "10.200.12.2",
+                "netmask": "255.255.240.0",
+                "router": "10.200.0.1",
+                "dns": "192.168.184.2",
+                "mac": mac,
+            }
+        )
+    )
+    bad_dns = tmp_path / "bad-dns.json"
+    bad_dns.write_text(
+        json.dumps(
+            {
+                "address": "10.200.0.2",
+                "netmask": "255.255.240.0",
+                "router": "10.200.0.1",
+                "dns": "",
+                "mac": mac,
+            }
+        )
+    )
+    script = f"""
+set -euo pipefail
+{helper}
+caas_preflight_validate_lease {shlex.quote(str(good))} {shlex.quote(str(subnet))} {mac} 192.168.184.2
+if caas_preflight_validate_lease {shlex.quote(str(bad))} {shlex.quote(str(subnet))} {mac} 192.168.184.2 2>/dev/null; then
+    echo unexpected >&2
+    exit 20
+fi
+if caas_preflight_validate_lease {shlex.quote(str(bad_dns))} {shlex.quote(str(subnet))} {mac} 192.168.184.2 2>/dev/null; then
+    echo unexpected >&2
+    exit 20
+fi
+"""
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, result.stderr
+
+
+def test_caas_preflight_dhcp_dns_is_added_and_reused(tmp_path):
+    helper = function_block("caas_preflight_tenant_dhcp_identity", "caas_preflight_assisted_service_host")
+    state_db = tmp_path / "state.sqlite3"
+    connection = sqlite3.connect(state_db)
+    connection.execute(
+        "CREATE TABLE subnets (uid TEXT, virtual_network_uid TEXT, vlan_interface TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO subnets VALUES (?, ?, ?)",
+        ("subnet-1", "vn-1", "s4cf14698dc32"),
+    )
+    connection.commit()
+    connection.close()
+    config_root = tmp_path / "dhcp"
+    config_dir = config_root / "vn-1"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "dnsmasq.conf"
+    config.write_text(
+        "port=0\n"
+        "interface=s4cf14698dc32\n"
+        "dhcp-range=set:s4cf14698dc32,10.200.0.0,static,255.255.240.0,12h\n"
+        "dhcp-option=tag:s4cf14698dc32,option:router,10.200.0.1\n"
+    )
+    config.chmod(0o600)
+    events = tmp_path / "events"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    dnsmasq = bin_dir / "dnsmasq"
+    dnsmasq.write_text("#!/bin/sh\nexit 0\n")
+    dnsmasq.chmod(0o755)
+    script = f"""
+set -euo pipefail
+{helper}
+CONTAINERLAB_NET_NODE=netnode
+FABRIC_DNS_SERVER=192.168.184.2
+AGENTLESS_NET_STATE_FILE={shlex.quote(str(state_db))}
+CAAS_TENANT_DHCP_CONFIG_ROOT={shlex.quote(str(config_root))}
+EVENTS={shlex.quote(str(events))}
+docker() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    if [[ "$1" == exec && "$2" == -i && "$3" == "$CONTAINERLAB_NET_NODE" \\
+        && "$4" == python3 && "$5" == - ]]; then
+        shift 4
+        python3 "$@"
+        return
+    fi
+    if [[ "$1" == exec && "$2" == "$CONTAINERLAB_NET_NODE" && "$3" == supervisorctl ]]; then
+        if [[ "$*" == *" status "* ]]; then
+            printf '%s RUNNING pid 1\\n' "${{@: -1}}"
+        fi
+        return 0
+    fi
+    if [[ "$1" == exec && "$2" == "$CONTAINERLAB_NET_NODE" && "$3" == grep ]]; then
+        shift 2
+        "$@"
+        return
+    fi
+    return 1
+}}
+caas_preflight_ensure_tenant_dhcp_dns subnet-1 192.168.184.2
+caas_preflight_ensure_tenant_dhcp_dns subnet-1 192.168.184.2
+if caas_preflight_ensure_tenant_dhcp_dns subnet-1 not-an-address 2>/dev/null; then
+    exit 20
+fi
+if caas_preflight_ensure_tenant_dhcp_dns missing-subnet 192.168.184.2 2>/dev/null; then
+    exit 20
+fi
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = config.read_text().splitlines()
+    assert "dhcp-option=tag:s4cf14698dc32,option:dns-server,192.168.184.2" in lines
+    assert config.stat().st_mode & 0o777 == 0o600
+    invocations = events.read_text().splitlines()
+    assert sum(
+        "supervisorctl -c /etc/agentless-net/supervisord.conf restart agentless-dhcp-vn-1" in line
+        for line in invocations
+    ) == 1
+
+
+def test_caas_preflight_ensure_hub_ipv4_forwarding_enables_and_reuses(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_hub_ipv4_forwarding",
+        "caas_preflight_tenant_namespace",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    oc_log = tmp_path / "oc.log"
+    state = tmp_path / "hub-forwarding"
+    oc = bin_dir / "oc"
+    oc.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['OC_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "if args[:2] == ['get', 'nodes']:\n"
+        "    mode = os.environ.get('NODE_MODE', 'one')\n"
+        "    nodes = [] if mode == 'none' else [\n"
+        "        {'metadata': {'name': 'hub-0'},\n"
+        "         'status': {'conditions': [{'type': 'Ready', 'status': 'True'}]}}\n"
+        "    ]\n"
+        "    if mode == 'two':\n"
+        "        nodes = nodes * 2\n"
+        "    print(json.dumps({'items': nodes}))\n"
+        "    raise SystemExit(0)\n"
+        "if args[:2] == ['debug', 'node/hub-0']:\n"
+        "    path = os.environ['HUB_STATE']\n"
+        "    value = open(path).read().strip() if os.path.exists(path) else '0'\n"
+        "    changed = 0\n"
+        "    if value == '0':\n"
+        "        value = '1'\n"
+        "        open(path, 'w').write('1')\n"
+        "        changed = 1\n"
+        "    print(f'OSAC-HUB-IPV4-FORWARDING={value} CHANGED={changed}')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n"
+    )
+    oc.chmod(0o755)
+    script = f"""
+set -euo pipefail
+info() {{ printf '%s\\n' "$*"; }}
+{helper}
+caas_preflight_ensure_hub_ipv4_forwarding
+caas_preflight_ensure_hub_ipv4_forwarding
+export NODE_MODE=none
+if caas_preflight_ensure_hub_ipv4_forwarding 2>/dev/null; then
+    exit 20
+fi
+export NODE_MODE=two
+if caas_preflight_ensure_hub_ipv4_forwarding 2>/dev/null; then
+    exit 20
+fi
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "OC_LOG": str(oc_log),
+            "HUB_STATE": str(state),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert state.read_text() == "1"
+    assert result.stdout.splitlines() == [
+        "Enabled IPv4 forwarding on hub node hub-0.",
+        "Reusing hub node hub-0 with IPv4 forwarding enabled.",
+    ]
+    calls = oc_log.read_text()
+    assert calls.count("debug node/hub-0 ") == 2
+    assert calls.count("sysctl -w net.ipv4.ip_forward=1") == 2
+
+
+def test_caas_preflight_hub_external_ip_hairpin_is_scoped_and_idempotent(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_hub_external_ip_hairpin",
+        "caas_preflight_assisted_service_host",
+    )
+    events = tmp_path / "events"
+    ipt_log = tmp_path / "iptables.log"
+    ipt_state = tmp_path / "iptables-state.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    iptables = bin_dir / "iptables"
+    iptables.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['IPT_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "path = os.environ['IPT_STATE']\n"
+        "state = json.load(open(path)) if os.path.exists(path) else {}\n"
+        "if args[:2] == ['-t', 'nat']:\n"
+        "    args = args[2:]\n"
+        "def save():\n"
+        "    json.dump(state, open(path, 'w'))\n"
+        "if args[0] == '-S':\n"
+        "    chain = args[1]\n"
+        "    for rule in state.get(chain, []):\n"
+        "        print('-A ' + chain + ' ' + ' '.join(rule))\n"
+        "elif args[0] == '-C':\n"
+        "    chain, rule = args[1], args[2:]\n"
+        "    sys.exit(0 if rule in state.get(chain, []) else 1)\n"
+        "elif args[0] == '-D':\n"
+        "    chain, rule = args[1], args[2:]\n"
+        "    state[chain] = [item for item in state.get(chain, []) if item != rule]\n"
+        "    save()\n"
+        "elif args[0] == '-I':\n"
+        "    chain, rule = args[1], args[3:]\n"
+        "    state.setdefault(chain, []).insert(0, rule)\n"
+        "    save()\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    iptables.chmod(0o755)
+    script = f"""
+set -euo pipefail
+CONTAINERLAB_NET_NODE=netnode
+FABRIC_HUB_ADDRESS=192.168.184.10
+HUB_PRIMARY_ADDRESS=192.168.162.10
+FABRIC_NETNODE_ADDRESS=192.168.184.2
+EVENTS={shlex.quote(str(events))}
+{helper}
+docker() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    if [[ "$1" == exec && "$2" == -i && "$3" == "$CONTAINERLAB_NET_NODE" \\
+        && "$4" == python3 && "$5" == - ]]; then
+        shift 4
+        python3 "$@"
+        return
+    fi
+    return 1
+}}
+caas_preflight_ensure_hub_external_ip_hairpin 198.18.0.2 192.168.184.240
+caas_preflight_ensure_hub_external_ip_hairpin 198.18.0.2 192.168.184.240
+caas_preflight_ensure_hub_external_ip_hairpin 198.18.0.3 192.168.184.241
+if caas_preflight_ensure_hub_external_ip_hairpin bad 192.168.184.240 2>/dev/null; then
+    echo unexpected >&2
+    exit 20
+fi
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "IPT_LOG": str(ipt_log),
+            "IPT_STATE": str(ipt_state),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    state = json.loads(ipt_state.read_text())
+    assert sum(
+        "192.168.184.10/32" in " ".join(rule) and "198.18.0.3/32" in " ".join(rule)
+        for rule in state["PREROUTING"]
+    ) == 1
+    assert sum(
+        "192.168.162.10/32" in " ".join(rule) and "198.18.0.3/32" in " ".join(rule)
+        for rule in state["PREROUTING"]
+    ) == 1
+    assert all(
+        "192.168.184.241" in " ".join(rule)
+        for rule in state["PREROUTING"]
+    )
+    assert all(
+        "192.168.184.2" in " ".join(rule) and "192.168.184.241/32" in " ".join(rule)
+        for rule in state["POSTROUTING"]
+    )
+    calls = ipt_log.read_text().splitlines()
+    # First call inserts four rules, second is a no-op, third replaces four.
+    assert sum(" -I " in f" {line} " for line in calls) == 8
+    assert sum(" -D " in f" {line} " for line in calls) == 4
+
+
+def test_caas_runner_reconciles_hub_api_hairpin_from_cluster_endpoints(tmp_path):
+    result = run_caas_library(
+        """
+caas_cluster_order_json() {
+    printf '{"status":{"apiEndpoint":"192.168.184.240"}}'
+}
+caas_automatic_external_ip() {
+    printf '{"status":{"address":"198.18.0.2"}}'
+}
+caas_preflight_ensure_hub_external_ip_hairpin() {
+    printf 'hairpin %s %s\\n' "$1" "$2"
+}
+caas_ensure_hub_api_hairpin
+"""
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "hairpin 198.18.0.2 192.168.184.240\n"
+
+
+def test_caas_preflight_tenant_ingress_hairpin_snat_is_idempotent(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_tenant_ingress_hairpin",
+        "caas_preflight_ensure_hub_ingress_hairpin",
+    )
+    events = tmp_path / "events"
+    ipt_log = tmp_path / "iptables.log"
+    ipt_state = tmp_path / "iptables-state.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ip_log = tmp_path / "ip.log"
+    ip = bin_dir / "ip"
+    ip.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >>"$IP_LOG"\n'
+        'if [ "$1" = netns ] && [ "$2" = exec ]; then\n'
+        '    shift 3\n'
+        '    exec "$@"\n'
+        "fi\n"
+        "exit 2\n"
+    )
+    ip.chmod(0o755)
+    iptables = bin_dir / "iptables"
+    iptables.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['IPT_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "path = os.environ['IPT_STATE']\n"
+        "state = json.load(open(path)) if os.path.exists(path) else {}\n"
+        "if args[:2] == ['-t', 'nat']:\n"
+        "    args = args[2:]\n"
+        "def save():\n"
+        "    json.dump(state, open(path, 'w'))\n"
+        "if args[0] == '-S':\n"
+        "    chain = args[1]\n"
+        "    for rule in state.get(chain, []):\n"
+        "        print('-A ' + chain + ' ' + ' '.join(rule))\n"
+        "elif args[0] == '-C':\n"
+        "    chain, rule = args[1], args[2:]\n"
+        "    sys.exit(0 if rule in state.get(chain, []) else 1)\n"
+        "elif args[0] == '-D':\n"
+        "    chain, rule = args[1], args[2:]\n"
+        "    state[chain] = [item for item in state.get(chain, []) if item != rule]\n"
+        "    save()\n"
+        "elif args[0] == '-I':\n"
+        "    chain, rule = args[1], args[3:]\n"
+        "    state.setdefault(chain, []).insert(0, rule)\n"
+        "    save()\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    iptables.chmod(0o755)
+    script = f"""
+set -euo pipefail
+CONTAINERLAB_NET_NODE=netnode
+EVENTS={shlex.quote(str(events))}
+{helper}
+caas_preflight_tenant_dhcp_identity() {{ printf 'vn-1\\ns4cf14698dc32\\n'; }}
+caas_preflight_tenant_namespace() {{ printf 'tenantns\\n'; }}
+docker() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    if [[ "$1" == exec && "$2" == -i && "$3" == "$CONTAINERLAB_NET_NODE" \\
+        && "$4" == python3 && "$5" == - ]]; then
+        shift 4
+        python3 "$@"
+        return
+    fi
+    return 1
+}}
+caas_preflight_ensure_tenant_ingress_hairpin subnet-1 10.200.12.0 10.200.0.1 10.200.0.0/20
+caas_preflight_ensure_tenant_ingress_hairpin subnet-1 10.200.12.0 10.200.0.1 10.200.0.0/20
+caas_preflight_ensure_tenant_ingress_hairpin subnet-1 10.200.12.5 10.200.0.1 10.200.0.0/20
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "IPT_LOG": str(ipt_log),
+            "IPT_STATE": str(ipt_state),
+            "IP_LOG": str(ip_log),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    state = json.loads(ipt_state.read_text())
+    assert len(state["POSTROUTING"]) == 1
+    rule = " ".join(state["POSTROUTING"][0])
+    assert "-s 10.200.0.0/20" in rule
+    assert "-d 10.200.12.5/32" in rule
+    assert "-o s4cf14698dc32" in rule
+    assert "osac-caas-tenant-ingress-hairpin" in rule
+    assert "-j SNAT --to-source 10.200.0.1" in rule
+    calls = ipt_log.read_text().splitlines()
+    assert sum(" -I POSTROUTING " in f" {line} " for line in calls) == 2
+    assert sum(" -D POSTROUTING " in f" {line} " for line in calls) == 1
+
+
+def test_caas_preflight_hub_ingress_hairpin_bounces_hub_traffic_safely(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_hub_ingress_hairpin",
+        "caas_preflight_assisted_service_host",
+    )
+    events = tmp_path / "events"
+    ipt_log = tmp_path / "iptables.log"
+    ipt_state = tmp_path / "iptables-state.json"
+    ip_log = tmp_path / "ip.log"
+    ip_state = tmp_path / "ip-state.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ip = bin_dir / "ip"
+    ip.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['IP_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "path = os.environ['IP_STATE']\n"
+        "state = json.load(open(path)) if os.path.exists(path) else {'rules': {}}\n"
+        "def save():\n"
+        "    json.dump(state, open(path, 'w'))\n"
+        "if args[:2] == ['rule', 'show']:\n"
+        "    for pref, rule in sorted(state['rules'].items()):\n"
+        "        print(pref + ': ' + rule)\n"
+        "elif args[:2] == ['rule', 'add']:\n"
+        "    pref = args[args.index('pref') + 1]\n"
+        "    rest = args[2:]\n"
+        "    index = rest.index('pref')\n"
+        "    rest = rest[:index] + rest[index + 2:]\n"
+        "    state['rules'][pref] = ' '.join(rest)\n"
+        "    save()\n"
+        "elif args[:2] == ['rule', 'del']:\n"
+        "    pref = args[args.index('pref') + 1]\n"
+        "    state['rules'].pop(pref, None)\n"
+        "    save()\n"
+        "elif args[:2] == ['route', 'replace']:\n"
+        "    state.setdefault('routes', []).append(' '.join(args))\n"
+        "    tokens = args[2:]\n"
+        "    table = ''\n"
+        "    if 'table' in tokens:\n"
+        "        index = tokens.index('table')\n"
+        "        table = tokens[index + 1]\n"
+        "        tokens = tokens[:index] + tokens[index + 2:]\n"
+        "    if table:\n"
+        "        state.setdefault('route_tables', {})[table] = ' '.join(tokens)\n"
+        "    save()\n"
+        "elif args[:2] == ['route', 'show']:\n"
+        "    table = args[args.index('table') + 1] if 'table' in args else ''\n"
+        "    line = state.get('route_tables', {}).get(table)\n"
+        "    if line:\n"
+        "        print(line)\n"
+        "    else:\n"
+        "        sys.exit(1)\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    ip.chmod(0o755)
+    iptables = bin_dir / "iptables"
+    iptables.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['IPT_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "path = os.environ['IPT_STATE']\n"
+        "state = json.load(open(path)) if os.path.exists(path) else {}\n"
+        "if args[:2] == ['-t', 'nat']:\n"
+        "    args = args[2:]\n"
+        "def save():\n"
+        "    json.dump(state, open(path, 'w'))\n"
+        "if args[0] == '-S':\n"
+        "    for rule in state.get(args[1], []):\n"
+        "        print('-A ' + args[1] + ' ' + ' '.join(rule))\n"
+        "elif args[0] == '-C':\n"
+        "    sys.exit(0 if args[2:] in state.get(args[1], []) else 1)\n"
+        "elif args[0] == '-D':\n"
+        "    state[args[1]] = [r for r in state.get(args[1], []) if r != args[2:]]\n"
+        "    save()\n"
+        "elif args[0] == '-I':\n"
+        "    state.setdefault(args[1], []).insert(0, args[3:])\n"
+        "    save()\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    iptables.chmod(0o755)
+    script = f"""
+set -euo pipefail
+CONTAINERLAB_NET_NODE=netnode
+CONTAINERLAB_UPSTREAM_ROUTER=router
+FABRIC_HUB_ADDRESS=192.168.184.10
+HUB_PRIMARY_ADDRESS=192.168.162.10
+CAAS_PROBE_NODE_ADDRESS=192.0.2.1
+CAAS_PROBE_CLIENT_ADDRESS=192.0.2.2
+CAAS_PROBE_CLIENT_INTERFACE=eth1
+CAAS_PROBE_UPLINK_INTERFACE=eth2
+EVENTS={shlex.quote(str(events))}
+{helper}
+docker() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    if [[ "$1" == exec && "$2" == -i && "$3" == "$CONTAINERLAB_NET_NODE" \\
+        && "$4" == python3 && "$5" == - ]]; then
+        shift 4
+        python3 "$@"
+        return
+    fi
+    if [[ "$1" == exec && "$2" == "$CONTAINERLAB_UPSTREAM_ROUTER" && "$3" == ip ]]; then
+        shift 3
+        ip "$@"
+        return
+    fi
+    return 1
+}}
+caas_preflight_ensure_hub_ingress_hairpin 198.18.0.3 osacvn1234h
+caas_preflight_ensure_hub_ingress_hairpin 198.18.0.3 osacvn1234h
+caas_preflight_ensure_hub_ingress_hairpin 198.18.0.4 osacvn1234h
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "EVENTS": str(events),
+            "IPT_LOG": str(ipt_log),
+            "IPT_STATE": str(ipt_state),
+            "IP_LOG": str(ip_log),
+            "IP_STATE": str(ip_state),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    ipt_state_value = json.loads(ipt_state.read_text())
+    assert len(ipt_state_value["POSTROUTING"]) == 2
+    nat_rules = " ".join(" ".join(rule) for rule in ipt_state_value["POSTROUTING"])
+    assert "192.168.184.10/32" in nat_rules
+    assert "192.168.162.10/32" in nat_rules
+    assert "198.18.0.4/32" in nat_rules
+    assert "osac-caas-hub-ingress-bypass" in nat_rules
+    ip_state_value = json.loads(ip_state.read_text())
+    assert sorted(ip_state_value["rules"].keys()) == ["1890", "1891", "1892"]
+    rules = " ".join(ip_state_value["rules"].values())
+    assert "iif eth1 from 192.168.184.10/32 to 198.18.0.4/32" in rules
+    assert "iif eth1 from 192.168.162.10/32 to 198.18.0.4/32" in rules
+    assert "iif osacvn1234h from 198.18.0.4/32" in rules
+    assert any(
+        "route replace default via 192.0.2.2 dev eth2 table 189" in route
+        for route in ip_state_value["routes"]
+    )
+    ip_calls = ip_log.read_text().splitlines()
+    assert "route replace 192.168.184.10/32 via 192.0.2.1 dev eth1" in ip_calls
+    assert "route replace 192.168.162.10/32 via 192.0.2.1 dev eth1" in ip_calls
+    assert sum(line.startswith("rule add ") for line in ip_calls) == 6
+    ipt_calls = ipt_log.read_text().splitlines()
+    assert sum(" -I POSTROUTING " in f" {line} " for line in ipt_calls) == 4
+    assert sum(" -D POSTROUTING " in f" {line} " for line in ipt_calls) == 2
+
+
+def test_caas_runner_publishes_all_admitted_hosted_control_plane_routes(tmp_path):
+    result = run_caas_library(
+        """
+export CAAS_ASSISTED_EDGE_STATE_DIR="$TEMP_DIR"
+mkdir -p "$CAAS_ASSISTED_EDGE_STATE_DIR"
+printf '{}\\n' >"$CAAS_ASSISTED_EDGE_STATE_DIR/caas-assisted-edge.state.json"
+caas_cluster_order_json() {
+    printf '{"status":{"clusterReference":{"namespace":"tenant-a","hostedClusterName":"hc-a"}}}'
+}
+oc() {
+    if [[ "$1" == get && "$2" == hostedcluster ]]; then
+        printf '{"status":{"ignitionEndpoint":"ignition.example.test"}}'
+        return 0
+    fi
+    if [[ "$1" == get && "$2" == routes ]]; then
+        printf '%s\\n' '{"items":[
+          {"spec":{"host":"oauth.example.test"},"status":{"ingress":[{"conditions":[{"type":"Admitted","status":"True"}]}]}},
+          {"spec":{"host":"konnectivity.example.test"},"status":{"ingress":[{"conditions":[{"type":"Admitted","status":"True"}]}]}},
+          {"spec":{"host":"denied.example.test"},"status":{"ingress":[{"conditions":[{"type":"Admitted","status":"False"}]}]}}
+        ]}'
+        return 0
+    fi
+    return 1
+}
+caas_assisted_service_publish_hub_host() {
+    printf 'pub %s\\n' "$1"
+}
+caas_publish_management_route_hosts
+""",
+        {"TEMP_DIR": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "pub ignition.example.test",
+        "pub konnectivity.example.test",
+        "pub oauth.example.test",
+    ]
+
+
+def test_caas_preflight_host_client_snat_is_scoped_and_idempotent(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_host_client_snat",
+        "caas_preflight_assisted_service_host",
+    )
+    events = tmp_path / "events"
+    ipt_log = tmp_path / "iptables.log"
+    ipt_state = tmp_path / "iptables-state.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    iptables = bin_dir / "iptables"
+    iptables.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['IPT_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "path = os.environ['IPT_STATE']\n"
+        "state = json.load(open(path)) if os.path.exists(path) else {}\n"
+        "if args[:2] == ['-t', 'nat']:\n"
+        "    args = args[2:]\n"
+        "def save():\n"
+        "    json.dump(state, open(path, 'w'))\n"
+        "if args[0] == '-C':\n"
+        "    sys.exit(0 if args[2:] in state.get(args[1], []) else 1)\n"
+        "elif args[0] == '-I':\n"
+        "    state.setdefault(args[1], []).insert(0, args[3:])\n"
+        "    save()\n"
+        "else:\n"
+        "    sys.exit(2)\n"
+    )
+    iptables.chmod(0o755)
+    script = f"""
+set -euo pipefail
+CONTAINERLAB_UPSTREAM_ROUTER=router
+LAB_EDGE_SUBNET=192.168.186.0/24
+CAAS_PROBE_CLIENT_ADDRESS=192.0.2.2
+CAAS_PROBE_CLIENT_INTERFACE=eth1
+EVENTS={shlex.quote(str(events))}
+{helper}
+docker() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    if [[ "$1" == inspect ]]; then
+        printf '4321\\n'
+        return 0
+    fi
+    return 1
+}}
+sudo() {{
+    printf '%s\\n' "$*" >>"$EVENTS"
+    "$@"
+}}
+nsenter() {{
+    while [[ "$1" != -n ]]; do shift; done
+    shift
+    "$@"
+}}
+caas_preflight_ensure_host_client_snat 198.18.0.0/24
+caas_preflight_ensure_host_client_snat 198.18.0.0/24
+if caas_preflight_ensure_host_client_snat not-a-cidr 2>/dev/null; then
+    exit 20
+fi
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "IPT_LOG": str(ipt_log),
+            "IPT_STATE": str(ipt_state),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    state = json.loads(ipt_state.read_text())
+    assert len(state["POSTROUTING"]) == 1
+    rule = " ".join(state["POSTROUTING"][0])
+    assert "-s 192.168.186.0/24" in rule
+    assert "-d 198.18.0.0/24" in rule
+    assert "-o eth1" in rule
+    assert "osac-caas-host-client-snat" in rule
+    assert "-j SNAT --to-source 192.0.2.2" in rule
+    calls = ipt_log.read_text().splitlines()
+    assert sum(" -I POSTROUTING " in f" {line} " for line in calls) == 1
+
+
+def test_caas_preflight_tenant_api_bridge_orchestrates_proxy_dnat_and_dns(tmp_path):
+    helper = function_block(
+        "caas_preflight_ensure_tenant_api_bridge",
+        "caas_preflight_cleanup_tenant_api_bridge",
+    )
+    script = f"""
+set -euo pipefail
+{helper}
+caas_preflight_ensure_tenant_api_proxy() {{ printf 'proxy %s\\n' "$*"; }}
+caas_preflight_ensure_tenant_api_dnat() {{ printf 'dnat %s\\n' "$*"; }}
+caas_preflight_ensure_tenant_dns_record() {{ printf 'dns %s\\n' "$*"; }}
+caas_preflight_ensure_tenant_api_bridge subnet-1 198.18.0.2 api.example.test \\
+    api-int.example.test 192.168.184.240 6443
+"""
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "proxy 192.168.184.240 6443",
+        "dnat subnet-1 198.18.0.2 6443",
+        "dns api.example.test 198.18.0.2",
+        "dns api-int.example.test 198.18.0.2",
+    ]
+
+
+def test_caas_runner_prepares_and_cleans_teardown_api_bridge() -> None:
+    runner = (REPO_ROOT / "vlan-e2e-caas.sh").read_text()
+    start = runner.index("\ncaas_delete_cluster() {") + 1
+    end = runner.index("\n}\n", start)
+    block = runner[start:end]
+    assert "caas_prepare_cluster_teardown_bridge" in block
+    assert block.index("caas_prepare_cluster_teardown_bridge") < block.index(
+        "caas_cli delete cluster"
+    )
+    assert block.index("caas_wait_for_cluster_removal") < block.index(
+        "caas_preflight_cleanup_tenant_api_bridge"
+    )
+    assert "assisted-image-service" in runner
+    assert "caas_preflight_cleanup_tenant_api_bridge" in function_block(
+        "caas_assisted_service_access_preflight",
+        "assert_fabric_isolation",
+    )
+
+
+def test_caas_preflight_tenant_dns_reuse_reapplies_redirect_rules_idempotently(tmp_path):
+    helper = function_block("caas_preflight_stop_tenant_dns", "caas_preflight_assert_backend")
+    expected_conf = tmp_path / "expected.conf"
+    expected_conf.write_text(
+        "# OSAC CaaS tenant resolver for hub management endpoints\n"
+        "port=5353\n"
+        "listen-address=192.168.184.2\n"
+        "bind-interfaces\n"
+        "no-hosts\n"
+        "no-resolv\n"
+        "server=192.168.184.2#53\n"
+        "host-record=assisted.example.test,192.0.2.2\n"
+        "host-record=ignition.example.test,192.0.2.2\n"
+        "pid-file=/run/osac-caas-tenant-dnsmasq.pid\n"
+        "log-facility=/run/osac-caas-tenant-dnsmasq.log\n"
+        "cache-size=0\n"
+    )
+    existing_rules = tmp_path / "rules.txt"
+    existing_rules.write_text(
+        "-A PREROUTING -i osacvn1234h -p tcp -m tcp --dport 53 "
+        "-m comment --comment osac-caas-tenant-dns -j DNAT "
+        "--to-destination 192.168.184.2:5353\n"
+        "-A PREROUTING -i osacvn1234h -p udp -m udp --dport 53 "
+        "-m comment --comment osac-caas-tenant-dns -j DNAT "
+        "--to-destination 192.168.184.2:5353\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker.log"
+    iptables_log = tmp_path / "iptables.log"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "open(os.environ['DOCKER_LOG'], 'a').write(' '.join(args) + '\\n')\n"
+        "if 'cat' in args:\n"
+        "    sys.stdout.write(open(os.environ['EXPECTED_CONF']).read())\n"
+        "    raise SystemExit(0)\n"
+        "if 'python3' in args:\n"
+        "    rest = args[args.index('python3') + 1:]\n"
+        "    os.execv(sys.executable, [sys.executable, *rest])\n"
+        "if any('nslookup' in arg for arg in args):\n"
+        "    raise SystemExit(0)\n"
+        "if any('pid=' in arg for arg in args):\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(0)\n"
+    )
+    docker.chmod(0o755)
+    iptables = bin_dir / "iptables"
+    iptables.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$IPT_LOG"\n'
+        'case "$*" in\n'
+        '  *"-S PREROUTING"*) cat "$IPT_RULES" ;;\n'
+        "esac\n"
+        "exit 0\n"
+    )
+    iptables.chmod(0o755)
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ :; }}
+CAAS_TENANT_DNS_PORT=5353
+FABRIC_DNS_SERVER=192.168.184.2
+FABRIC_HUB_ADDRESS=192.168.184.10
+CONTAINERLAB_NET_NODE=netnode
+{helper}
+caas_preflight_ensure_tenant_dns assisted.example.test 192.0.2.2 osacvn1234h ignition.example.test
+caas_preflight_ensure_tenant_dns assisted.example.test 192.0.2.2 osacvn1234h ignition.example.test
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DOCKER_LOG": str(docker_log),
+            "IPT_LOG": str(iptables_log),
+            "IPT_RULES": str(existing_rules),
+            "EXPECTED_CONF": str(expected_conf),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    docker_calls = docker_log.read_text()
+    assert docker_calls.count("cat /etc/agentless-net/caas-tenant-dnsmasq.conf") == 2
+    assert "exec -d " not in docker_calls
+    iptables_calls = iptables_log.read_text().splitlines()
+    deletions = [line for line in iptables_calls if " -D PREROUTING " in line]
+    insertions = [line for line in iptables_calls if " -I PREROUTING " in line]
+    assert len(deletions) == 4
+    assert len(insertions) == 4
+    assert all(" -d " not in line for line in insertions)
+    assert sum(
+        " -I PREROUTING 1 -i osacvn1234h -p tcp --dport 53 " in line
+        for line in insertions
+    ) == 2
+    assert sum(
+        " -I PREROUTING 1 -i osacvn1234h -p udp --dport 53 " in line
+        for line in insertions
+    ) == 2
+
+
+def test_caas_publish_management_hub_host_updates_exact_proxy_and_dns_allowlists(tmp_path):
+    helper = function_block("caas_preflight_write_edge_state", "caas_preflight_assert_backend")
+    events = tmp_path / "events"
+    state_dir = tmp_path / "edge-state"
+    script = f"""
+set -euo pipefail
+info() {{ printf 'info %s\\n' "$*" >>"$EVENTS"; }}
+CAAS_ASSISTED_EDGE_STATE_DIR={shlex.quote(str(state_dir))}
+{helper}
+caas_preflight_ensure_edge_proxy() {{
+    printf 'edge %s\\n' "$*" >>"$EVENTS"
+}}
+caas_preflight_ensure_tenant_dns() {{
+    printf 'dns %s\\n' "$*" >>"$EVENTS"
+}}
+caas_preflight_write_edge_state 192.0.2.2 198.18.0.1 assisted.example.test \\
+    osacvn1234h 192.168.184.10 443 '[]'
+caas_assisted_service_publish_hub_host 'Ignition.Example.Test.'
+caas_assisted_service_publish_hub_host 'ignition.example.test'
+caas_assisted_service_publish_hub_host 'other.example.test'
+if caas_assisted_service_publish_hub_host 'bad/host.example.test' 2>/dev/null; then
+    exit 20
+fi
+"""
+    result = run_bash(tmp_path, script, {"EVENTS": str(events)})
+    assert result.returncode == 0, result.stderr
+    lines = events.read_text().splitlines()
+    edge_calls = [line for line in lines if line.startswith("edge ")]
+    dns_calls = [line for line in lines if line.startswith("dns ")]
+    assert edge_calls == [
+        "edge 192.0.2.2 198.18.0.1 assisted.example.test 192.168.184.10 443 ignition.example.test",
+        "edge 192.0.2.2 198.18.0.1 assisted.example.test 192.168.184.10 443 "
+        "ignition.example.test other.example.test",
+    ]
+    assert dns_calls == [
+        "dns assisted.example.test 192.0.2.2 osacvn1234h ignition.example.test",
+        "dns assisted.example.test 192.0.2.2 osacvn1234h ignition.example.test other.example.test",
+    ]
+    state = json.loads((state_dir / "caas-assisted-edge.state.json").read_text())
+    assert state["extra_hosts"] == ["ignition.example.test", "other.example.test"]

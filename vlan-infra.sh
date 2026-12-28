@@ -86,6 +86,17 @@ CAAS_WORKER_INSTANCE_TYPE="${CAAS_WORKER_INSTANCE_TYPE:-ci-worker-bm}"
 # Optional run-scoped values file (0600) written by the CaaS runner for DNS
 # settings and credentials that must not live in Git.
 VLAN_E2E_EXTRA_VALUES_FILE="${VLAN_E2E_EXTRA_VALUES_FILE:-}"
+CAAS_ASSISTED_EDGE_STATE_DIR="${CAAS_ASSISTED_EDGE_STATE_DIR:-${REPO_ROOT}/.artifacts/agentless-net-lab/caas-assisted-edge}"
+CAAS_ASSISTED_EDGE_LISTEN_ADDRESS="${CAAS_ASSISTED_EDGE_LISTEN_ADDRESS:-192.0.2.2}"
+CAAS_ASSISTED_EDGE_PORT="${CAAS_ASSISTED_EDGE_PORT:-443}"
+CAAS_TENANT_DNS_PORT="${CAAS_TENANT_DNS_PORT:-5353}"
+CAAS_TENANT_DHCP_CONFIG_ROOT="${CAAS_TENANT_DHCP_CONFIG_ROOT:-/etc/agentless-net/dhcp}"
+CAAS_TENANT_API_PROXY_PORT="${CAAS_TENANT_API_PROXY_PORT:-16443}"
+CAAS_TENANT_API_PROXY_SCRIPT="/etc/agentless-net/caas-tenant-api-proxy.py"
+CAAS_TENANT_API_PROXY_CONFIG="/etc/agentless-net/caas-tenant-api-proxy.json"
+CAAS_TENANT_API_PROXY_PID_FILE="/run/osac-caas-tenant-api-proxy.pid"
+CAAS_PREFLIGHT_CLIENT_MTU="${CAAS_PREFLIGHT_CLIENT_MTU:-1500}"
+CAAS_PREFLIGHT_PROBE_STATE_FILE=""
 
 # Dedicated non-routed administration network for AAP/provider SSH to the
 # switches and network node. It is intentionally independent of the hub's
@@ -123,7 +134,9 @@ FABRIC_NETNODE_ADDRESS="${FABRIC_NETNODE_ADDRESS:-192.168.184.2}"
 FABRIC_HUB_MAC="${FABRIC_HUB_MAC:-52:54:00:fa:00:10}"
 FABRIC_METALLB_RANGE="${FABRIC_METALLB_RANGE:-192.168.184.240-192.168.184.250}"
 FABRIC_HUB_INTERFACE=""
-FABRIC_WORKER_BOOT_MAC="${FABRIC_WORKER_BOOT_MAC:-52:54:00:bb:cc:ab}"
+BMAAS_FRESH_HOST_MAC="${BMAAS_FRESH_HOST_MAC:-52:54:00:bb:cc:03}"
+BMAAS_LEGACY_FABRIC_MAC="${BMAAS_LEGACY_FABRIC_MAC:-52:54:00:ba:aa:01}"
+BMAAS_VM_DISK_SIZE="${BMAAS_VM_DISK_SIZE:-150G}"
 FABRIC_DNS_SERVER="${FABRIC_DNS_SERVER:-${FABRIC_NETNODE_ADDRESS}}"
 FABRIC_PROVISIONING_DHCP_RANGE="${FABRIC_PROVISIONING_DHCP_RANGE:-192.168.184.20,192.168.184.239}"
 FABRIC_DNS_PID_FILE="/run/osac-fabric-dnsmasq.pid"
@@ -7583,20 +7596,6 @@ PY
 }
 
 
-bmaas_test_infra_dir() {
-    printf '%s\n' "${OSAC_TEST_INFRA_DIR:-${REPO_ROOT}/../osac-test-infra}"
-}
-
-bmaas_test_infra_ref() {
-    if [[ "${VLAN_E2E_CAAS_LAB:-false}" == true ]]; then
-        # The CaaS lab needs the virtual BMH sizing inputs (BMH_CPU,
-        # BMH_MEMORY_MIB) that this revision adds.
-        printf '%s\n' "${OSAC_TEST_INFRA_REF:-994c29331b924506748c860b136ca38f7637b50e}"
-        return 0
-    fi
-    printf '%s\n' "${OSAC_TEST_INFRA_REF:-4cacab7f7afe56ed111465e096c0331771edfda9}"
-}
-
 bmaas_host_state_file() {
     printf '%s\n' "${BMAAS_HOST_STATE_FILE:-${REPO_ROOT}/.artifacts/agentless-net-lab/hosts.json}"
 }
@@ -7703,29 +7702,169 @@ bmaas_wire_host_link_to_switch_guest() {
     info "Wired the ${switch}/${switch_port} BMaaS link into guest port ${tap}."
 }
 
-ensure_worker_boot_nic_on_fabric() {
-    local vm="$1" current_source vm_state attach_flags=()
-    current_source="$(virsh domiflist "$vm" \
-        | awk -v mac="$FABRIC_WORKER_BOOT_MAC" '$5 == mac { print $3; exit }')"
-    if [[ "$current_source" == "$FABRIC_BRIDGE" ]]; then
+bmaas_vm_storage_pool_name() {
+    printf 'bmh-%s\n' "$MGMT_CLONE_NAME"
+}
+
+bmaas_vm_disk_dir() {
+    printf '%s\n' "${BMAAS_VM_DISK_DIR:-/tmp/virtual-bmh-disks-${MGMT_CLONE_NAME}}"
+}
+
+bmaas_ensure_vm_storage_pool() {
+    local pool dir existing_target pool_info pool_xml pool_state
+    pool="$(bmaas_vm_storage_pool_name)"
+    dir="$(bmaas_vm_disk_dir)"
+    mkdir -p "$dir" || die "Could not create the virtual BMH disk directory ${dir}"
+    chmod 0755 "$dir" || die "Could not set permissions on ${dir}"
+    if virsh pool-info "$pool" >/dev/null 2>&1; then
+        pool_xml="$(virsh pool-dumpxml "$pool")" \
+            || die "Could not inspect libvirt storage pool ${pool}"
+        existing_target="$(sed -n 's:.*<path>\(.*\)</path>.*:\1:p' <<<"$pool_xml")"
+        [[ "${existing_target%/}" == "${dir%/}" ]] \
+            || die "Libvirt storage pool ${pool} targets ${existing_target:-unknown}, not ${dir}"
+    else
+        virsh pool-define-as "$pool" dir --target "$dir" >/dev/null \
+            || die "Could not define libvirt storage pool ${pool}"
+    fi
+    pool_info="$(virsh pool-info "$pool")" \
+        || die "Could not inspect libvirt storage pool ${pool}"
+    pool_state="$(awk '/^State:/ { print $2; exit }' <<<"$pool_info")"
+    if [[ "$pool_state" != running ]]; then
+        virsh pool-start "$pool" >/dev/null \
+            || die "Could not start libvirt storage pool ${pool}"
+    fi
+}
+
+bmaas_create_virtual_bmh() {
+    local name="$1" mac="$2" bridge="$3"
+    local disk_dir disk_path vars_path domain_xml
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "Refusing unsafe virtual BMH name ${name}"
+    [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] \
+        || die "Refusing invalid virtual BMH MAC ${mac}"
+    [[ -f /usr/share/OVMF/OVMF_CODE.secboot.fd && -f /usr/share/OVMF/OVMF_VARS.fd ]] \
+        || die "The OVMF UEFI firmware files required for the virtual BMH are missing"
+    bmaas_ensure_vm_storage_pool
+    disk_dir="$(bmaas_vm_disk_dir)"
+    disk_path="${disk_dir}/${name}.qcow2"
+    vars_path="${disk_dir}/${name}-VARS.fd"
+    [[ ! -e "$disk_path" && ! -e "$vars_path" ]] \
+        || die "Partial virtual BMH storage already exists for ${name}"
+    qemu-img create -f qcow2 "$disk_path" "$BMAAS_VM_DISK_SIZE" >/dev/null \
+        || die "Could not create the virtual BMH disk ${disk_path}"
+    cp /usr/share/OVMF/OVMF_VARS.fd "$vars_path" \
+        || die "Could not create the virtual BMH UEFI variables ${vars_path}"
+    chmod 0600 "$vars_path" || die "Could not restrict ${vars_path}"
+    domain_xml="$(cat <<EOF
+<domain type='kvm'>
+  <name>${name}</name>
+  <memory unit='MiB'>${BMAAS_HOST_MEMORY_MIB:-8192}</memory>
+  <vcpu>${BMAAS_HOST_CPU:-4}</vcpu>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <loader readonly='yes' secure='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE.secboot.fd</loader>
+    <nvram>${vars_path}</nvram>
+    <boot dev='network'/>
+    <boot dev='hd'/>
+  </os>
+  <cpu mode='host-passthrough' check='none' migratable='on'/>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='${disk_path}'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <interface type='bridge'>
+      <mac address='${mac}'/>
+      <source bridge='${bridge}'/>
+      <model type='virtio'/>
+    </interface>
+    <console type='pty'/>
+  </devices>
+</domain>
+EOF
+)" || die "Could not render the virtual BMH domain definition"
+    virsh define /dev/stdin >/dev/null <<<"$domain_xml" \
+        || die "Could not define the virtual BMH ${name}"
+    info "Created virtual BMH ${name} with one NIC ${mac} on ${bridge}."
+}
+
+# Normalize a carried-over virtual BMH to the single-NIC lab layout. The
+# original boot NIC moves to the dedicated BMaaS bridge; only the known
+# lab-added data NIC is removed. Mutation requires the VM powered off and the
+# BMH unclaimed so no running worker is changed underneath OSAC.
+bmaas_normalize_host_nic() {
+    local bmh_name="$1" bmh_namespace="$2" bridge="$3"
+    local boot_mac bmh_json vm_state entry_type entry_source entry_mac entry_line
+    local boot_type="" boot_source="" other_type="" other_source="" other_mac=""
+    local -a entries=()
+    boot_mac="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o jsonpath='{.spec.bootMACAddress}' 2>/dev/null \
+        | tr 'A-F' 'a-f')" || die "Could not read the boot MAC of BareMetalHost ${bmh_name}"
+    [[ "$boot_mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] \
+        || die "BareMetalHost ${bmh_name} has no valid bootMACAddress: ${boot_mac:-unset}"
+    mapfile -t entries < <(virsh domiflist "$bmh_name" 2>/dev/null \
+        | awk 'NR > 2 && NF >= 5 { print $2 " " $3 " " $5 }')
+    ((${#entries[@]} > 0)) || die "Virtual BMH ${bmh_name} has no network interfaces"
+    if ((${#entries[@]} == 1)); then
+        read -r boot_type entry_source entry_mac <<<"${entries[0]}"
+        entry_mac="${entry_mac,,}"
+        [[ "$entry_mac" == "$boot_mac" && "$entry_source" == "$bridge" ]] \
+            || die "Virtual BMH ${bmh_name} has one NIC ${entry_mac} on ${entry_source}, expected boot NIC ${boot_mac} on ${bridge}"
         return 0
     fi
-    if [[ -n "$current_source" && "$current_source" != "$(virsh net-info "$MGMT_LIBVIRT_NET" | awk '/^Bridge:/{print $2}')" \
-        && "$current_source" != "$MGMT_LIBVIRT_NET" ]]; then
-        die "Worker boot NIC ${FABRIC_WORKER_BOOT_MAC} is attached to unexpected source ${current_source}"
+    for entry_line in "${entries[@]}"; do
+        read -r entry_type entry_source entry_mac <<<"$entry_line"
+        entry_mac="${entry_mac,,}"
+        if [[ "$entry_mac" == "$boot_mac" ]]; then
+            [[ -z "$boot_source" ]] \
+                || die "Virtual BMH ${bmh_name} has duplicate boot NIC ${boot_mac}"
+            boot_type="$entry_type"
+            boot_source="$entry_source"
+        elif [[ "$entry_mac" == "$BMAAS_LEGACY_FABRIC_MAC" ]]; then
+            [[ "$entry_source" == "$bridge" && -z "$other_mac" ]] \
+                || die "Virtual BMH ${bmh_name} has unexpected lab-added NIC ${entry_mac} on ${entry_source}"
+            other_type="$entry_type"
+            other_source="$entry_source"
+            other_mac="$entry_mac"
+        else
+            die "Virtual BMH ${bmh_name} has unexpected NIC ${entry_mac} on ${entry_source}; inspect the lab before changing it"
+        fi
+    done
+    [[ -n "$boot_source" ]] \
+        || die "Virtual BMH ${bmh_name} has no NIC with its BMH boot MAC ${boot_mac}"
+    if [[ "$boot_source" == "$bridge" && -z "$other_mac" ]]; then
+        return 0
     fi
-    vm_state="$(virsh domstate "$vm" 2>/dev/null)" || die "Could not inspect ${vm}"
-    if [[ "$vm_state" == running ]]; then
-        attach_flags=(--live)
+    vm_state="$(virsh domstate "$bmh_name" 2>/dev/null)" \
+        || die "Could not inspect virtual BMH ${bmh_name}"
+    [[ "$vm_state" == "shut off" ]] \
+        || die "Virtual BMH ${bmh_name} must be powered off to migrate its NIC layout"
+    bmh_json="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json)" \
+        || die "Could not read BareMetalHost ${bmh_name}"
+    jq -e '(.spec.consumerRef // null) == null and (.metadata.deletionTimestamp // null) == null' \
+        <<<"$bmh_json" >/dev/null \
+        || die "BareMetalHost ${bmh_name} is claimed or deleting; refusing NIC migration"
+    info "Normalizing virtual BMH ${bmh_name} to one NIC: boot NIC ${boot_mac} on ${bridge}..."
+    if [[ -n "$other_mac" ]]; then
+        virsh detach-interface "$bmh_name" "$other_type" --mac "$other_mac" --config >/dev/null \
+            || die "Could not remove legacy lab-added NIC ${other_mac} from ${bmh_name}"
     fi
-    info "Moving worker boot NIC ${FABRIC_WORKER_BOOT_MAC} off the management network onto ${FABRIC_BRIDGE}..."
-    if [[ -n "$current_source" ]]; then
-        virsh detach-interface "$vm" network --mac "$FABRIC_WORKER_BOOT_MAC" --config "${attach_flags[@]}" >/dev/null \
-            || die "Could not detach the worker boot NIC from the management network"
+    if [[ "$boot_source" != "$bridge" ]]; then
+        virsh detach-interface "$bmh_name" "$boot_type" --mac "$boot_mac" --config >/dev/null \
+            || die "Could not detach boot NIC ${boot_mac} from ${bmh_name}"
+        virsh attach-interface --domain "$bmh_name" --type bridge --source "$bridge" \
+            --model virtio --mac "$boot_mac" --config >/dev/null \
+            || die "Could not attach boot NIC ${boot_mac} to ${bridge}"
     fi
-    virsh attach-interface --domain "$vm" --type bridge --source "$FABRIC_BRIDGE" \
-        --model virtio --mac "$FABRIC_WORKER_BOOT_MAC" --config "${attach_flags[@]}" >/dev/null \
-        || die "Could not attach the worker boot NIC to ${FABRIC_BRIDGE}"
+    local current_macs current_sources
+    current_macs="$(virsh domiflist "$bmh_name" | awk 'NR > 2 && NF >= 5 { print tolower($5) }')"
+    current_sources="$(virsh domiflist "$bmh_name" | awk 'NR > 2 && NF >= 5 { print $3 }')"
+    [[ "$current_macs" == "$boot_mac" && "$current_sources" == "$bridge" ]] \
+        || die "Virtual BMH ${bmh_name} did not converge to boot NIC ${boot_mac} on ${bridge}"
 }
 
 bmaas_redfish_bmc_address() {
@@ -7999,16 +8138,16 @@ ensure_bmaas_bmh_bmc() {
 # Prepare one reusable virtual BareMetalHost. Existing extra hosts are left
 # untouched; only the selected host is connected to the AgentlessNet fabric.
 bmaas_prepare_hosts() {
-    local state_file inventory_file infra_dir setup_script bmh_name bridge host_link fabric_mac switch vm_state
+    local state_file legacy_inventory_file bmh_name bridge host_link switch vm_state
+    local fresh=false vm_exists bmh_exists fabric_mac
     local bmh_namespace="${OSAC_BMH_NAMESPACE:-host-inventory}"
     host_link="bmaas-l1"
     bridge="br-bmaas-l1"
     switch="${CONTAINERLAB_PREFIX}-leaf-1"
-    fabric_mac="52:54:00:ba:aa:01"
     state_file="$(bmaas_host_state_file)"
-    inventory_file="${HOME}/virtual-bmh-inventory-${MGMT_CLONE_NAME}.json"
-    mkdir -p "$(dirname "$state_file")"
-    chmod 0700 "$(dirname "$state_file")"
+    legacy_inventory_file="${HOME}/virtual-bmh-inventory-${MGMT_CLONE_NAME}.json"
+    mkdir -p "$(dirname "$state_file")" || die "Could not create the host state directory"
+    chmod 0700 "$(dirname "$state_file")" || die "Could not restrict the host state directory"
 
     if [[ -f "$state_file" ]]; then
         bmh_name="$(jq -r '.hosts[0].name // empty' "$state_file")"
@@ -8019,74 +8158,29 @@ bmaas_prepare_hosts() {
         oc get bmh "$bmh_name" -n "$bmh_namespace" >/dev/null 2>&1 \
             || die "Recorded BMaaS host ${bmh_name} is missing; inspect the lab before recovery"
         info "Reusing the recorded BMaaS host ${bmh_name}."
-    elif [[ -f "$inventory_file" ]]; then
-        bmh_name="$(jq -r '.hosts[0].name // empty' "$inventory_file")"
+    elif [[ -f "$legacy_inventory_file" ]]; then
+        bmh_name="$(jq -r '.hosts[0].name // empty' "$legacy_inventory_file")"
         [[ -n "$bmh_name" ]] \
-            || die "BMaaS CI inventory does not name a host"
+            || die "Legacy BMaaS host inventory does not name a host"
         virsh dominfo "$bmh_name" >/dev/null 2>&1 \
-            || die "BMaaS inventory VM ${bmh_name} is missing; inspect the lab before recovery"
+            || die "Legacy BMaaS host VM ${bmh_name} is missing; inspect the lab before recovery"
         oc get bmh "$bmh_name" -n "$bmh_namespace" >/dev/null 2>&1 \
-            || die "BMaaS inventory host ${bmh_name} is missing; inspect the lab before recovery"
-        info "Adopting one BareMetalHost from the existing BMaaS CI inventory."
+            || die "Legacy BMaaS host ${bmh_name} is missing; inspect the lab before recovery"
+        info "Adopting the recorded legacy BMaaS host ${bmh_name}."
     else
         bmh_name="virtual-bmh-${MGMT_CLONE_NAME}-1"
-        local vm_exists=false bmh_exists=false
+        vm_exists=false
+        bmh_exists=false
         virsh dominfo "$bmh_name" >/dev/null 2>&1 && vm_exists=true
         oc get bmh "$bmh_name" -n "$bmh_namespace" >/dev/null 2>&1 && bmh_exists=true
         if [[ "$vm_exists" == true && "$bmh_exists" == true ]]; then
             info "Adopting the existing BMaaS virtual host ${bmh_name}."
         elif [[ "$vm_exists" == false && "$bmh_exists" == false ]]; then
-            infra_dir="$(bmaas_test_infra_dir)"
-            setup_script="${infra_dir}/.github/scripts/setup-virtual-bmh.sh"
-            [[ -f "$setup_script" ]] \
-                || die "BMaaS host setup script is missing: ${setup_script}; set OSAC_TEST_INFRA_DIR to the current osac-test-infra checkout"
-            local expected_infra_ref actual_infra_ref
-            expected_infra_ref="$(bmaas_test_infra_ref)"
-            actual_infra_ref="$(git -C "$infra_dir" rev-parse HEAD 2>/dev/null)" \
-                || die "Could not resolve the osac-test-infra revision"
-            [[ "$actual_infra_ref" == "$expected_infra_ref" ]] \
-                || die "BMaaS host setup requires osac-test-infra ${expected_infra_ref}; got ${actual_infra_ref}"
-            info "Creating one reusable virtual BareMetalHost using BMaaS CI setup..."
-            CLONE_NAME="$MGMT_CLONE_NAME" \
-                KUBECONFIG="$KUBECONFIG" \
-                BMH_NAMESPACE="$bmh_namespace" \
-                BMH_COUNT=1 \
-                SUSHY_PORT="$SUSHY_PORT" \
-                BMH_CPU="${BMAAS_HOST_CPU:-4}" \
-                BMH_MEMORY_MIB="${BMAAS_HOST_MEMORY_MIB:-8192}" \
-                bash "$setup_script" 9>&-
-            [[ -f "$inventory_file" ]] \
-                || die "BMaaS CI setup did not write its raw host inventory"
-            bmh_name="$(jq -r '.hosts[0].name // empty' "$inventory_file")"
-            [[ -n "$bmh_name" ]] \
-                || die "BMaaS CI inventory does not name a host"
+            fresh=true
         else
             die "Partial BMaaS host state exists for ${bmh_name}; inspect the lab before setup"
         fi
     fi
-
-    # Save host ownership before attaching the fabric NIC. If a later bridge or
-    # port setup step fails, the next run can adopt this host.
-    python3 - "$state_file" "$bmh_name" <<'PY'
-import json
-import os
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-name = sys.argv[2]
-host = {
-    "name": name,
-    "interface": "data-0",
-    "switch": "clab-agentless-net-lab-leaf-1",
-    "port": "swp5",
-    "fabric_mac": "52:54:00:ba:aa:01",
-}
-tmp = path.with_suffix(".tmp")
-tmp.write_text(json.dumps({"hosts": [host]}, indent=2) + "\n")
-tmp.chmod(0o600)
-os.replace(tmp, path)
-PY
 
     local existing_link_details
     if ip link show "$host_link" >/dev/null 2>&1; then
@@ -8104,7 +8198,6 @@ PY
             || die "Could not add the dedicated BMaaS host link ${switch}/swp5"
     fi
     bmaas_wire_host_link_to_switch_guest "$switch" swp5
-    ensure_worker_boot_nic_on_fabric "$bmh_name"
     if ! ip link show "$bridge" >/dev/null 2>&1; then
         sudo ip link add "$bridge" type bridge
     fi
@@ -8143,52 +8236,38 @@ PY
         done
     fi
 
-    if ! virsh domiflist "$bmh_name" | awk -v bridge="$bridge" '$3 == bridge { found=1 } END { exit !found }'; then
-        vm_state="$(virsh domstate "$bmh_name" 2>/dev/null)" \
-            || die "Could not inspect BMaaS host VM ${bmh_name}"
-        if [[ "$vm_state" == running ]]; then
-            virsh attach-interface --domain "$bmh_name" --type bridge \
-                --source "$bridge" --model virtio --mac "$fabric_mac" --config --live \
-                || die "Could not attach the BMaaS fabric NIC to ${bmh_name}"
-        else
-            virsh attach-interface --domain "$bmh_name" --type bridge \
-                --source "$bridge" --model virtio --mac "$fabric_mac" --config \
-                || die "Could not attach the BMaaS fabric NIC to ${bmh_name}"
-        fi
+    if [[ "$fresh" == true ]]; then
+        fabric_mac="${BMAAS_FRESH_HOST_MAC,,}"
+        bmaas_create_virtual_bmh "$bmh_name" "$fabric_mac" "$bridge"
+    else
+        fabric_mac="$(oc get bmh "$bmh_name" -n "$bmh_namespace" \
+            -o jsonpath='{.spec.bootMACAddress}' 2>/dev/null | tr 'A-F' 'a-f')" \
+            || die "Could not read the boot MAC of BareMetalHost ${bmh_name}"
+        [[ "$fabric_mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] \
+            || die "BareMetalHost ${bmh_name} has no valid bootMACAddress: ${fabric_mac:-unset}"
+        bmaas_normalize_host_nic "$bmh_name" "$bmh_namespace" "$bridge"
     fi
 
-    oc label bmh "$bmh_name" -n "$bmh_namespace" \
-        osac.openshift.io/host-type=default --overwrite >/dev/null
-    oc annotate bmh "$bmh_name" -n "$bmh_namespace" \
-        "osac.openshift.io/interface-macs={\"data-0\":\"${fabric_mac}\"}" --overwrite >/dev/null
-    ensure_bmaas_sushy_emulator
-    ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"
-    local hardware_nics ready=false
-    hardware_nics="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json \
-        | jq -r '.status.hardware.nics[]?.mac | ascii_downcase')"
-    if ! grep -Fxq "$fabric_mac" <<<"$hardware_nics"; then
-        oc annotate bmh "$bmh_name" -n "$bmh_namespace" \
-            inspect.metal3.io= --overwrite >/dev/null
-        for ((attempt = 1; attempt <= 180; attempt++)); do
-            if [[ "$(oc get bmh "$bmh_name" -n "$bmh_namespace" \
-                -o jsonpath='{.status.provisioning.state}' 2>/dev/null || true)" == available ]]; then
-                ready=true
-                break
-            fi
-            sleep 5
-        done
-        [[ "$ready" == true ]] || die "BMaaS host ${bmh_name} did not return to available after NIC inspection"
-        hardware_nics="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json \
-            | jq -r '.status.hardware.nics[]?.mac | ascii_downcase')"
-    else
-        ready=true
-    fi
-    [[ "$ready" == true ]] || {
-        printf 'BMaaS host %s is not available after fabric NIC setup\n' "$bmh_name" >&2
-        return 1
-    }
-    grep -Fxq "$fabric_mac" <<<"$hardware_nics" \
-        || die "BMaaS host ${bmh_name} hardware inspection did not report its AgentlessNet NIC"
+    python3 - "$state_file" "$bmh_name" "$fabric_mac" <<'PY'
+import json
+import os
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+name, mac = sys.argv[2:]
+host = {
+    "name": name,
+    "interface": "data-0",
+    "switch": "clab-agentless-net-lab-leaf-1",
+    "port": "swp5",
+    "fabric_mac": mac,
+}
+tmp = path.with_suffix(".tmp")
+tmp.write_text(json.dumps({"hosts": [host]}, indent=2) + "\n")
+tmp.chmod(0o600)
+os.replace(tmp, path)
+PY
 
     python3 - "$state_file" "$BMAAS_HOST_PORTS_FILE" <<'PY'
 import json
@@ -8207,6 +8286,2435 @@ path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(json.dumps(ports, indent=2) + "\n")
 path.chmod(0o600)
 PY
+}
+
+bmaas_provisioning_vlan_id() {
+    awk '
+      /^[[:space:]]*agentless_net_provisioning_network:[[:space:]]*$/ { in_block = 1; next }
+      in_block && /^[[:space:]]+vlan_id:[[:space:]]*[0-9]+[[:space:]]*$/ {
+        print $2
+        exit
+      }
+      in_block && /^[^[:space:]]/ { exit }
+    ' "$CONTAINERLAB_INVENTORY"
+}
+
+bmaas_assert_provisioning_path() {
+    local switch="$1" port="$2" vlan_id switch_json
+    vlan_id="$(bmaas_provisioning_vlan_id)"
+    [[ "$vlan_id" =~ ^[0-9]+$ ]] \
+        || die "Could not read the provisioning VLAN from ${CONTAINERLAB_INVENTORY}"
+    switch_json="$(switch_admin_exec "$switch" bridge -j vlan show dev "$port")" \
+        || die "Could not read VLAN state for BMaaS port ${switch}/${port}"
+    jq -e --arg port "$port" --argjson vlan "$vlan_id" '
+      length == 1
+      and .[0].ifname == $port
+      and (.[0].vlans | length == 1)
+      and (.[0].vlans[0].vlan | tonumber) == $vlan
+      and (.[0].vlans[0].flags | index("PVID") != null)
+      and (.[0].vlans[0].flags | index("Egress Untagged") != null)
+    ' <<<"$switch_json" >/dev/null \
+        || die "BMaaS port ${switch}/${port} is not an access port on the provisioning VLAN ${vlan_id}"
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+      pid="$(cat "$1" 2>/dev/null || true)"
+      [ -n "$pid" ] && kill -0 "$pid"
+    ' sh "$FABRIC_DNS_PID_FILE" \
+        || die "Fabric provisioning DNS/DHCP service is not running on ${CONTAINERLAB_NET_NODE}"
+    docker exec "$CONTAINERLAB_NET_NODE" nslookup quay.io "$FABRIC_DNS_SERVER" >/dev/null 2>&1 \
+        || die "Fabric provisioning DNS does not resolve the image registry from ${FABRIC_DNS_SERVER}"
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+      ip route show default dev eth2 | grep -Fq "via "
+    ' >/dev/null 2>&1 \
+        || die "Fabric provisioning network has no default egress route on eth2"
+    [[ -n "$(oc get endpoints baremetal-operator-webhook-service \
+        -n openshift-machine-api -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)" ]] \
+        || die "Metal3 BareMetalHost webhook endpoints are not ready for provisioning callbacks"
+}
+
+bmaas_register_prepared_host() {
+    local state_file bmh_name bmh_namespace bridge switch port fabric_mac
+    local vm_state uuid bmc_address bmc_secret bmc_password boot_mac bmh_json state nics
+    local -a entries=()
+    state_file="$(bmaas_host_state_file)"
+    [[ -f "$state_file" ]] || die "No prepared BMaaS host state exists: ${state_file}"
+    bmh_name="$(jq -er '.hosts[0].name' "$state_file")" \
+        || die "Prepared BMaaS host state does not name a host"
+    bridge="br-bmaas-l1"
+    switch="$(jq -er '.hosts[0].switch' "$state_file")" \
+        || die "Prepared BMaaS host state does not name a switch"
+    port="$(jq -er '.hosts[0].port' "$state_file")" \
+        || die "Prepared BMaaS host state does not name a port"
+    fabric_mac="$(jq -er '.hosts[0].fabric_mac' "$state_file" | tr 'A-F' 'a-f')" \
+        || die "Prepared BMaaS host state does not name a NIC MAC"
+    bmh_namespace="${OSAC_BMH_NAMESPACE:-host-inventory}"
+
+    mapfile -t entries < <(virsh domiflist "$bmh_name" 2>/dev/null \
+        | awk 'NR > 2 && NF >= 5 { print $3 " " $5 }')
+    ((${#entries[@]} == 1)) \
+        || die "Virtual BMH ${bmh_name} must have exactly one NIC, found ${#entries[@]}"
+    [[ "${entries[0],,}" == "${bridge,,} ${fabric_mac}" ]] \
+        || die "Virtual BMH ${bmh_name} NIC layout is not one NIC ${fabric_mac} on ${bridge}: ${entries[0]}"
+
+    bmaas_assert_provisioning_path "$switch" "$port"
+
+    bmaas_ensure_vm_storage_pool
+    ensure_bmaas_sushy_emulator
+
+    if ! oc get bmh "$bmh_name" -n "$bmh_namespace" >/dev/null 2>&1; then
+        uuid="$(virsh domuuid "$bmh_name")" \
+            || die "Could not read the UUID of virtual BMH ${bmh_name}"
+        bmc_address="redfish-virtualmedia+http://${HUB_HOST_ADDRESS}:${SUSHY_PORT}/redfish/v1/Systems/${uuid}"
+        bmc_secret="${bmh_name}-bmc-secret"
+        bmc_password="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" \
+            || die "Could not generate lab BMC credentials for ${bmh_name}"
+        oc apply -f - >/dev/null <<EOF || die "Could not register BareMetalHost ${bmh_name}"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${bmc_secret}
+  namespace: ${bmh_namespace}
+type: Opaque
+stringData:
+  username: admin
+  password: ${bmc_password}
+---
+apiVersion: metal3.io/v1alpha1
+kind: BareMetalHost
+metadata:
+  name: ${bmh_name}
+  namespace: ${bmh_namespace}
+spec:
+  online: true
+  bootMACAddress: "${fabric_mac}"
+  bootMode: UEFI
+  automatedCleaningMode: metadata
+  rootDeviceHints:
+    deviceName: /dev/vda
+  bmc:
+    address: "${bmc_address}"
+    credentialsName: ${bmc_secret}
+EOF
+        unset bmc_password
+    fi
+
+    boot_mac="$(oc get bmh "$bmh_name" -n "$bmh_namespace" \
+        -o jsonpath='{.spec.bootMACAddress}' 2>/dev/null | tr 'A-F' 'a-f')" \
+        || die "Could not read the boot MAC of BareMetalHost ${bmh_name}"
+    [[ "$boot_mac" == "$fabric_mac" ]] \
+        || die "BareMetalHost ${bmh_name} bootMACAddress ${boot_mac} does not match its single NIC ${fabric_mac}"
+
+    oc label bmh "$bmh_name" -n "$bmh_namespace" \
+        osac.openshift.io/host-type=default --overwrite >/dev/null
+    oc annotate bmh "$bmh_name" -n "$bmh_namespace" \
+        "osac.openshift.io/interface-macs={\"data-0\":\"${fabric_mac}\"}" --overwrite >/dev/null
+    ensure_bmaas_bmh_bmc "$bmh_name" "$bmh_namespace"
+
+    vm_state="$(virsh domstate "$bmh_name" 2>/dev/null)" \
+        || die "Could not inspect virtual BMH ${bmh_name}"
+    case "$vm_state" in
+        running) ;;
+        "shut off")
+            virsh start "$bmh_name" >/dev/null \
+                || die "Could not start virtual BMH ${bmh_name}"
+            ;;
+        paused)
+            virsh resume "$bmh_name" >/dev/null \
+                || die "Could not resume virtual BMH ${bmh_name}"
+            ;;
+        *) die "Virtual BMH ${bmh_name} is in unsupported state ${vm_state}" ;;
+    esac
+
+    local attempt inspect_needed=false
+    bmh_json="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json)" \
+        || die "Could not read BareMetalHost ${bmh_name}"
+    nics="$(jq -r '[.status.hardware.nics[]?.mac // empty | ascii_downcase] | unique | join(" ")' <<<"$bmh_json")"
+    if [[ "$nics" != "$fabric_mac" ]]; then
+        inspect_needed=true
+        oc annotate bmh "$bmh_name" -n "$bmh_namespace" \
+            inspect.metal3.io= --overwrite >/dev/null \
+            || die "Could not request hardware inspection of ${bmh_name}"
+    fi
+    for ((attempt = 1; attempt <= 180; attempt++)); do
+        bmh_json="$(oc get bmh "$bmh_name" -n "$bmh_namespace" -o json 2>/dev/null || true)"
+        state="$(jq -r '.status.provisioning.state // ""' <<<"$bmh_json" 2>/dev/null || true)"
+        nics="$(jq -r '[.status.hardware.nics[]?.mac // empty | ascii_downcase] | unique | join(" ")' <<<"$bmh_json" 2>/dev/null || true)"
+        if [[ "$state" == available && "$nics" == "$fabric_mac" ]]; then
+            info "BareMetalHost ${bmh_name} is available with one fabric NIC ${fabric_mac} on the provisioning network."
+            return 0
+        fi
+        sleep 5
+    done
+    if [[ "$inspect_needed" == true ]]; then
+        die "BareMetalHost ${bmh_name} did not converge to available with its single NIC ${fabric_mac} after inspection"
+    fi
+    die "BareMetalHost ${bmh_name} did not become available with its single NIC ${fabric_mac}"
+}
+
+caas_preflight_run_aap_job() {
+    local task="$1" extra_vars_file="$2" result_file="$3"
+    local route token template job_id
+    template="${AAP_PREFIX}-${task//_/-}"
+    if ! route="$(oc get route osac-aap -n "$OSAC_NAMESPACE" -o jsonpath='{.spec.host}')"; then
+        printf 'ERROR: could not read the AAP Controller route before launching %s\n' "$template" >&2
+        return 1
+    fi
+    if ! token="$(oc exec deployment/osac-operator -n "$OSAC_NAMESPACE" -- \
+        sh -c 'printf %s "$OSAC_AAP_TOKEN"' 2>/dev/null)"; then
+        printf 'ERROR: could not obtain the AAP API token before launching %s\n' "$template" >&2
+        return 1
+    fi
+    if [[ -z "$route" || -z "$token" ]]; then
+        printf 'ERROR: AAP Controller route or API token is unavailable for %s\n' "$template" >&2
+        unset token
+        return 1
+    fi
+    if ! AAP_API_ROUTE="https://${route}" AAP_API_TOKEN="$token" \
+        AAP_API_CA_FILE="$AAP_API_CA_FILE" \
+        python3 "$AAP_JOBS_HELPER" launch \
+            --job-template "$template" \
+            --extra-vars "$extra_vars_file" \
+            --output "$result_file" \
+            --project-name "$AAP_PROJECT_NAME" \
+            --project-revision "$AAP_PROJECT_EXPECTED_REVISION" \
+            --ee-name "$AAP_EXECUTION_ENVIRONMENT_NAME" \
+            --ee-image "$AAP_IMAGE" \
+            --timeout "$AAP_JOB_TIMEOUT"; then
+        unset token
+        return 1
+    fi
+    unset token
+    if ! job_id="$(jq -er '.job_id' "$result_file")"; then
+        printf 'ERROR: AAP helper returned invalid job metadata for %s\n' "$template" >&2
+        return 1
+    fi
+    info "AAP ${template} completed as job ${job_id} at project revision ${AAP_PROJECT_EXPECTED_REVISION}."
+}
+
+caas_preflight_write_probe_state() {
+    local state_file="$1" container="$2" link="$3" api_id="$4"
+    local attachment_uid="$5" subnet_id="$6" mac="$7" tmp
+    tmp="${state_file}.tmp.$$"
+    jq -n --arg container "$container" --arg link "$link" --arg api_id "$api_id" \
+        --arg attachment_uid "$attachment_uid" --arg subnet_id "$subnet_id" \
+        --arg mac "$mac" \
+        '{container:$container, link:$link, api_id:$api_id,
+          attachment_uid:$attachment_uid, subnet_id:$subnet_id, mac:$mac}' \
+        > "$tmp" \
+        || return 1
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$state_file"
+}
+
+caas_preflight_probe_state_value() {
+    local state_file="$1" key="$2"
+    jq -er --arg key "$key" '.[$key] // ""' "$state_file"
+}
+
+caas_preflight_log() {
+    printf '==> %s\n' "$*"
+}
+
+caas_preflight_write_udhcpc_hook() {
+    local output_file="$1"
+    cat >"$output_file" <<'SH'
+#!/bin/sh
+set -eu
+umask 077
+interface=eth0
+action="${1:-}"
+case "$action" in
+    deconfig)
+        ip address flush dev "$interface" || true
+        ip route flush dev "$interface" || true
+        ;;
+    bound|renew)
+        : "${ip:?udhcpc did not provide an address}"
+        : "${subnet:?udhcpc did not provide a netmask}"
+        prefix="$(printf '%s\n' "$subnet" | awk -F. '
+          NF != 4 { exit 1 }
+          { bits = 0; for (i = 1; i <= 4; i++) {
+              octet = $i + 0
+              if (octet < 0 || octet > 255) exit 1
+              while (octet > 0) { bits += octet % 2; octet = int(octet / 2) }
+            }
+            print bits
+          }')"
+        ip address flush dev "$interface"
+        ip address add "$ip/$prefix" dev "$interface"
+        if [ -n "${router:-}" ]; then
+            gateway="${router%% *}"
+            ip route replace default via "$gateway" dev "$interface"
+        fi
+        mkdir -p /run/osac-dhcp
+        lease_file=/run/osac-dhcp/lease.json
+        mac="$(cat "/sys/class/net/$interface/address")"
+        printf '{"address":"%s","netmask":"%s","router":"%s","dns":"%s","mac":"%s"}\n' \
+            "$ip" "$subnet" "${router:-}" "${dns:-}" "$mac" > "${lease_file}.tmp"
+        mv "${lease_file}.tmp" "$lease_file"
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+SH
+    chmod 0700 "$output_file"
+}
+
+caas_preflight_write_resolv_conf() {
+    local output_file="$1" dns_server="$2"
+    mkdir -p "$(dirname "$output_file")" || return 1
+    printf 'nameserver %s\noptions timeout:2 attempts:1\n' "$dns_server" >"$output_file" \
+        || return 1
+    chmod 0600 "$output_file"
+}
+
+caas_preflight_prepare_ingress_ca() {
+    local output_file="$1"
+    oc get configmap default-ingress-cert -n openshift-config-managed -o json \
+        | jq -er '.data["ca-bundle.crt"] | select(type == "string" and length > 0)' \
+            >"$output_file" \
+        || return 1
+    chmod 0600 "$output_file"
+}
+
+caas_preflight_default_subnet_id() {
+    local subnets
+    subnets="$("$CLI_BIN" --config "$CLI_CONFIG_DIR" --tenant "$OSAC_TENANT" \
+        get subnets -o json)" || return 1
+    jq -s -r '
+      (if length == 1 and (.[0] | type) == "array" then .[0] else . end)
+      | map(select((.spec.virtual_network.name // .spec.virtualNetwork.name // "") == "default"))
+      | if length != 1 then
+          error("expected exactly one Subnet in the default VirtualNetwork")
+        else .[0].id end' <<<"$subnets"
+}
+
+caas_preflight_subnet_input_json() {
+    local subnet_id="$1" subnet_cr
+    subnet_cr="$(subnet_cr_json "$subnet_id" "")" || return 1
+    jq -ce '
+      .status.taskInput as $input
+      | if ($input | type) != "object" then
+          error("Subnet has no stored taskInput snapshot")
+        else $input end' <<<"$subnet_cr"
+}
+
+caas_preflight_virtual_network_id() {
+    local subnet_id="$1"
+    caas_preflight_subnet_input_json "$subnet_id" \
+        | jq -er '.virtual_network.id | select(type == "string" and length > 0)'
+}
+
+caas_preflight_nat_gateway_external_ip() {
+    local virtual_network_id="$1" json
+    json="$(oc get natgateways -n "$NETWORKING_NAMESPACE" -o json)" || return 1
+    jq -er --arg vn "$virtual_network_id" '
+      [.items[]? | select(.spec.virtualNetwork == $vn)]
+      | if length != 1 then
+          error("expected exactly one NATGateway for VirtualNetwork " + $vn)
+        else .[0] end
+      | select(([.status.conditions[]? | select(.type == "Ready" and .status == "True")] | length) > 0)
+      | .status.taskInput.external_ip.address
+      | select(type == "string" and test("^[0-9.]+$"))' <<<"$json"
+}
+
+caas_preflight_tenant_host_interface() {
+    local virtual_network_id="$1" interface
+    interface="$(docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$AGENTLESS_NET_STATE_FILE" "$virtual_network_id" <<'PY'
+import pathlib
+import re
+import sqlite3
+import sys
+
+path, uid = sys.argv[1:]
+if not pathlib.Path(path).exists():
+    raise SystemExit("AgentlessNet state database is missing")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    row = connection.execute(
+        "SELECT host_interface FROM virtual_networks WHERE uid = ?", (uid,)
+    ).fetchone()
+finally:
+    connection.close()
+if row is None:
+    raise SystemExit(f"VirtualNetwork {uid} is absent from AgentlessNet state")
+interface = str(row[0] or "")
+if not re.fullmatch(r"osacvn[a-zA-Z0-9_.-]+", interface):
+    raise SystemExit(f"VirtualNetwork {uid} has an invalid host interface: {interface!r}")
+print(interface)
+PY
+)" || return 1
+    [[ -n "$interface" ]] || return 1
+    docker exec "$CONTAINERLAB_NET_NODE" ip link show dev "$interface" >/dev/null 2>&1 \
+        || return 1
+    printf '%s\n' "$interface"
+}
+
+caas_preflight_tenant_dhcp_identity() {
+    local subnet_id="$1"
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$AGENTLESS_NET_STATE_FILE" "$subnet_id" <<'PY'
+import pathlib
+import re
+import sqlite3
+import sys
+
+path, uid = sys.argv[1:]
+if not pathlib.Path(path).exists():
+    raise SystemExit("AgentlessNet state database is missing")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    row = connection.execute(
+        "SELECT virtual_network_uid, vlan_interface FROM subnets WHERE uid = ?",
+        (uid,),
+    ).fetchone()
+finally:
+    connection.close()
+if row is None:
+    raise SystemExit(f"Subnet {uid} is absent from AgentlessNet state")
+virtual_network_uid = str(row[0] or "")
+vlan_interface = str(row[1] or "")
+if not re.fullmatch(r"[A-Za-z0-9._-]+", virtual_network_uid):
+    raise SystemExit("Subnet VirtualNetwork UID is invalid")
+if not re.fullmatch(r"[A-Za-z0-9_.:-]+", vlan_interface):
+    raise SystemExit("Subnet VLAN interface is invalid")
+print(virtual_network_uid)
+print(vlan_interface)
+PY
+}
+
+caas_preflight_ensure_tenant_dhcp_dns() {
+    local subnet_id="$1" dns_server="${2:-$FABRIC_DNS_SERVER}"
+    local identity vn_uid vlan_interface config_path program desired_line changed attempt
+    [[ -n "$subnet_id" ]] || return 1
+    [[ "$dns_server" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    identity="$(caas_preflight_tenant_dhcp_identity "$subnet_id")" || return 1
+    vn_uid="$(sed -n '1p' <<<"$identity")"
+    vlan_interface="$(sed -n '2p' <<<"$identity")"
+    [[ -n "$vn_uid" && -n "$vlan_interface" ]] || return 1
+    config_path="${CAAS_TENANT_DHCP_CONFIG_ROOT}/${vn_uid}/dnsmasq.conf"
+    program="agentless-dhcp-${vn_uid}"
+    desired_line="dhcp-option=tag:${vlan_interface},option:dns-server,${dns_server}"
+    # AgentlessNet renders the Subnet DHCP configuration without option 6, so
+    # guests receive no resolver. Advertise the tenant resolver address in the
+    # lab and reassert it after provider rewrites (probe/worker attachments).
+    changed="$(docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$config_path" "$desired_line" <<'PY'
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+import tempfile
+
+path = pathlib.Path(sys.argv[1])
+line = sys.argv[2]
+try:
+    info = path.lstat()
+except FileNotFoundError:
+    raise SystemExit(f"AgentlessNet DHCP configuration {path} is missing")
+if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+    raise SystemExit("AgentlessNet DHCP configuration has unsafe type or owner")
+try:
+    original = path.read_bytes()
+    content = original.decode("ascii")
+except (OSError, UnicodeDecodeError) as error:
+    raise SystemExit(f"could not read AgentlessNet DHCP configuration: {error}")
+if line in content.splitlines():
+    print("unchanged")
+    raise SystemExit(0)
+if content and not content.endswith("\n"):
+    content += "\n"
+content += line + "\n"
+fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.caas-dns.", dir=path.parent)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    subprocess.run(
+        ["dnsmasq", "--test", f"--conf-file={temporary}"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if path.read_bytes() != original:
+        raise SystemExit("AgentlessNet DHCP configuration changed while updating")
+    os.replace(temporary, path)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+print("changed")
+PY
+)" || return 1
+    case "$changed" in
+        unchanged)
+            if ! docker exec "$CONTAINERLAB_NET_NODE" supervisorctl \
+                    -c /etc/agentless-net/supervisord.conf status "$program" \
+                    2>/dev/null | grep -Fq ' RUNNING '; then
+                docker exec "$CONTAINERLAB_NET_NODE" supervisorctl \
+                    -c /etc/agentless-net/supervisord.conf start "$program" \
+                    >/dev/null 2>&1 || true
+            fi
+            ;;
+        changed)
+            if ! docker exec "$CONTAINERLAB_NET_NODE" supervisorctl \
+                    -c /etc/agentless-net/supervisord.conf restart "$program" \
+                    >/dev/null 2>&1; then
+                docker exec "$CONTAINERLAB_NET_NODE" supervisorctl \
+                    -c /etc/agentless-net/supervisord.conf start "$program" \
+                    >/dev/null 2>&1 || return 1
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+        if docker exec "$CONTAINERLAB_NET_NODE" supervisorctl \
+                -c /etc/agentless-net/supervisord.conf status "$program" \
+                2>/dev/null | grep -Fq ' RUNNING ' \
+            && docker exec "$CONTAINERLAB_NET_NODE" grep -Fxq -- \
+                "$desired_line" "$config_path" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+caas_preflight_ensure_hub_external_ip_hairpin() {
+    local external_ip="$1" target_ip="$2"
+    local hub_primary="${HUB_PRIMARY_ADDRESS:-}"
+    local -a hub_sources=("$FABRIC_HUB_ADDRESS")
+    [[ -n "$external_ip" && -n "$target_ip" ]] || return 1
+    [[ -z "$hub_primary" || "$hub_primary" == "$FABRIC_HUB_ADDRESS" ]] \
+        || hub_sources+=("$hub_primary")
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$external_ip" "$target_ip" "$FABRIC_NETNODE_ADDRESS" "${hub_sources[@]}" <<'PY' || return 1
+import ipaddress
+import shlex
+import subprocess
+import sys
+
+external_ip, target_ip, snat_source, *hub_sources = sys.argv[1:]
+for value in (external_ip, target_ip, snat_source, *hub_sources):
+    if str(ipaddress.IPv4Address(value)) != value:
+        raise SystemExit(f"invalid IPv4 address: {value}")
+if not hub_sources:
+    raise SystemExit("no hub source address supplied")
+marker = "osac-caas-hub-eip-hairpin"
+desired = []
+for source in hub_sources:
+    desired.append([
+        "PREROUTING",
+        "-i", "eth1",
+        "-s", f"{source}/32",
+        "-d", f"{external_ip}/32",
+        "-m", "comment", "--comment", marker,
+        "-j", "DNAT", "--to-destination", target_ip,
+    ])
+    desired.append([
+        "POSTROUTING",
+        "-s", f"{source}/32",
+        "-d", f"{target_ip}/32",
+        "-m", "comment", "--comment", marker,
+        "-j", "SNAT", "--to-source", snat_source,
+    ])
+
+def iptables(*arguments):
+    return subprocess.run(
+        ["iptables", "-t", "nat", *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def existing_rules(chain):
+    result = iptables("-S", chain)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"iptables -S {chain} failed")
+    rules = []
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+        if fields[:2] == ["-A", chain] and marker in fields:
+            rules.append(fields[2:])
+    return rules
+
+existing_count = len(existing_rules("PREROUTING")) + len(existing_rules("POSTROUTING"))
+all_present = True
+for rule in desired:
+    chain, *arguments = rule
+    if iptables("-C", chain, *arguments).returncode != 0:
+        all_present = False
+if all_present and existing_count == len(desired):
+    raise SystemExit(0)
+for chain in ("PREROUTING", "POSTROUTING"):
+    for arguments in existing_rules(chain):
+        result = iptables("-D", chain, *arguments)
+        if result.returncode != 0:
+            raise SystemExit(result.stderr.strip() or f"could not delete {chain} rule")
+for rule in desired:
+    chain, *arguments = rule
+    result = iptables("-I", chain, "1", *arguments)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or f"could not insert {chain} rule")
+PY
+}
+
+caas_preflight_ensure_hub_ipv4_forwarding() {
+    local node output state
+    node="$(oc get nodes -o json | jq -er '
+      [.items[]
+       | select(any(.status.conditions[]?;
+           .type == "Ready" and .status == "True"))
+       | .metadata.name]
+      | if length == 1 then .[0] else empty end')" || {
+        printf 'ERROR: could not identify the single Ready hub node\n' >&2
+        return 1
+    }
+    output="$(oc debug "node/${node}" -- chroot /host sh -c '
+      value="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || cat /proc/sys/net/ipv4/ip_forward)"
+      case "$value" in
+        1) changed=0 ;;
+        0)
+          sysctl -w net.ipv4.ip_forward=1 >/dev/null || exit 1
+          value="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || cat /proc/sys/net/ipv4/ip_forward)"
+          changed=1
+          ;;
+        *) exit 1 ;;
+      esac
+      [[ "$value" == 1 ]] || exit 1
+      printf "OSAC-HUB-IPV4-FORWARDING=%s CHANGED=%s\n" "$value" "$changed"
+    ' 2>/dev/null)" || {
+        printf 'ERROR: could not inspect or enable IPv4 forwarding on hub node %s\n' "$node" >&2
+        return 1
+    }
+    state="$(sed -n 's/^OSAC-HUB-IPV4-FORWARDING=\([01]\) CHANGED=\([01]\)$/\1 \2/p' <<<"$output" | tail -n 1)"
+    if [[ "$state" != "1 0" && "$state" != "1 1" ]]; then
+        printf 'ERROR: hub node %s IPv4 forwarding did not converge\n' "$node" >&2
+        return 1
+    fi
+    if [[ "$state" == "1 1" ]]; then
+        info "Enabled IPv4 forwarding on hub node ${node}."
+    else
+        info "Reusing hub node ${node} with IPv4 forwarding enabled."
+    fi
+}
+
+caas_preflight_tenant_namespace() {
+    local virtual_network_id="$1" namespace
+    namespace="$(docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$AGENTLESS_NET_STATE_FILE" "$virtual_network_id" <<'PY'
+import pathlib
+import re
+import sqlite3
+import sys
+
+path, uid = sys.argv[1:]
+if not pathlib.Path(path).exists():
+    raise SystemExit("AgentlessNet state database is missing")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    row = connection.execute(
+        "SELECT namespace_name FROM virtual_networks WHERE uid = ?", (uid,)
+    ).fetchone()
+finally:
+    connection.close()
+if row is None:
+    raise SystemExit(f"VirtualNetwork {uid} is absent from AgentlessNet state")
+namespace = str(row[0] or "")
+if not re.fullmatch(r"[A-Za-z0-9_.-]+", namespace):
+    raise SystemExit(f"VirtualNetwork {uid} has an invalid namespace name")
+print(namespace)
+PY
+)" || return 1
+    [[ -n "$namespace" ]] || return 1
+    docker exec "$CONTAINERLAB_NET_NODE" ip netns list 2>/dev/null \
+        | awk '{print $1}' | grep -Fxq -- "$namespace" || return 1
+    printf '%s\n' "$namespace"
+}
+
+caas_preflight_ensure_tenant_ingress_hairpin() {
+    local subnet_id="$1" target_ip="$2" gateway_ip="$3" subnet_cidr="$4"
+    local identity vn_uid vlan_interface namespace
+    identity="$(caas_preflight_tenant_dhcp_identity "$subnet_id")" || return 1
+    vn_uid="$(sed -n '1p' <<<"$identity")"
+    vlan_interface="$(sed -n '2p' <<<"$identity")"
+    [[ -n "$vn_uid" && -n "$vlan_interface" ]] || return 1
+    namespace="$(caas_preflight_tenant_namespace "$vn_uid")" || return 1
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$namespace" "$target_ip" "$gateway_ip" "$subnet_cidr" "$vlan_interface" <<'PY' || return 1
+import ipaddress
+import shlex
+import subprocess
+import sys
+
+namespace, target_ip, gateway_ip, subnet_cidr, vlan_interface = sys.argv[1:]
+if str(ipaddress.IPv4Address(target_ip)) != target_ip:
+    raise SystemExit(f"invalid ingress target address: {target_ip}")
+if str(ipaddress.IPv4Address(gateway_ip)) != gateway_ip:
+    raise SystemExit(f"invalid Subnet gateway address: {gateway_ip}")
+if str(ipaddress.ip_network(subnet_cidr, strict=True)) != subnet_cidr:
+    raise SystemExit(f"invalid Subnet CIDR: {subnet_cidr}")
+marker = "osac-caas-tenant-ingress-hairpin"
+desired = [
+    "-s", subnet_cidr,
+    "-d", f"{target_ip}/32",
+    "-o", vlan_interface,
+    "-m", "comment", "--comment", marker,
+    "-j", "SNAT", "--to-source", gateway_ip,
+]
+
+def iptables(*arguments):
+    return subprocess.run(
+        ["ip", "netns", "exec", namespace, "iptables", "-t", "nat", *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def existing_rules():
+    result = iptables("-S", "POSTROUTING")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "iptables -S POSTROUTING failed")
+    rules = []
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+        if fields[:2] == ["-A", "POSTROUTING"] and marker in fields:
+            rules.append(fields[2:])
+    return rules
+
+existing = existing_rules()
+if len(existing) == 1 and iptables("-C", "POSTROUTING", *desired).returncode == 0:
+    raise SystemExit(0)
+for rule in existing:
+    result = iptables("-D", "POSTROUTING", *rule)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "could not delete ingress hairpin rule")
+result = iptables("-I", "POSTROUTING", "1", *desired)
+if result.returncode != 0:
+    raise SystemExit(result.stderr.strip() or "could not insert ingress hairpin rule")
+PY
+}
+
+caas_preflight_ensure_hub_ingress_hairpin() {
+    local external_ip="$1" host_interface="$2"
+    local hub_primary="${HUB_PRIMARY_ADDRESS:-}"
+    local router_node="${CAAS_PROBE_NODE_ADDRESS:-192.0.2.1}"
+    local router_client="${CAAS_PROBE_CLIENT_ADDRESS:-192.0.2.2}"
+    local router_interface="${CAAS_PROBE_CLIENT_INTERFACE:-eth1}"
+    local uplink_interface="${CAAS_PROBE_UPLINK_INTERFACE:-eth2}"
+    local hub_source
+    local -a hub_sources=("$FABRIC_HUB_ADDRESS")
+    [[ -n "$external_ip" && -n "$host_interface" ]] || return 1
+    [[ -z "$hub_primary" || "$hub_primary" == "$FABRIC_HUB_ADDRESS" ]] \
+        || hub_sources+=("$hub_primary")
+    for hub_source in "${hub_sources[@]}"; do
+        docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" ip route replace \
+            "${hub_source}/32" via "$router_node" dev "$router_interface" \
+            >/dev/null 2>&1 || return 1
+    done
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$external_ip" "$host_interface" "$router_client" "$uplink_interface" \
+        "${hub_sources[@]}" <<'PY' || return 1
+import ipaddress
+import re
+import shlex
+import subprocess
+import sys
+
+external_ip, host_interface, router_gateway, uplink_interface, *hub_sources = sys.argv[1:]
+for value in (external_ip, router_gateway, *hub_sources):
+    if str(ipaddress.IPv4Address(value)) != value:
+        raise SystemExit(f"invalid IPv4 address: {value}")
+if not hub_sources:
+    raise SystemExit("no hub source address supplied")
+if not re.fullmatch(r"[A-Za-z0-9_.:-]+", host_interface):
+    raise SystemExit("invalid VirtualNetwork host interface")
+if not re.fullmatch(r"[A-Za-z0-9_.:-]+", uplink_interface):
+    raise SystemExit("invalid ExternalIP uplink interface")
+nat_marker = "osac-caas-hub-ingress-bypass"
+desired_nat = []
+for source in hub_sources:
+    desired_nat.append([
+        "-s", f"{source}/32",
+        "-d", f"{external_ip}/32",
+        "-o", uplink_interface,
+        "-m", "comment", "--comment", nat_marker,
+        "-j", "ACCEPT",
+    ])
+
+def iptables(*arguments):
+    return subprocess.run(
+        ["iptables", "-t", "nat", *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def ip(*arguments):
+    return subprocess.run(
+        ["ip", *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def existing_nat_bypass():
+    result = iptables("-S", "POSTROUTING")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "iptables -S POSTROUTING failed")
+    rules = []
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+        if fields[:2] == ["-A", "POSTROUTING"] and nat_marker in fields:
+            rules.append(fields[2:])
+    return rules
+
+existing = existing_nat_bypass()
+if not (
+    len(existing) == len(desired_nat)
+    and all(
+        iptables("-C", "POSTROUTING", *rule).returncode == 0
+        for rule in desired_nat
+    )
+):
+    for rule in existing:
+        result = iptables("-D", "POSTROUTING", *rule)
+        if result.returncode != 0:
+            raise SystemExit(result.stderr.strip() or "could not delete ingress NAT bypass")
+    for rule in desired_nat:
+        result = iptables("-I", "POSTROUTING", "1", *rule)
+        if result.returncode != 0:
+            raise SystemExit(result.stderr.strip() or "could not insert ingress NAT bypass")
+
+route_table = "189"
+
+def normalize_address(value):
+    return value[:-3] if value.endswith("/32") else value
+
+def rule_tokens(line):
+    fields = line.split()
+    if not fields or not fields[0].endswith(":"):
+        return None, None
+    pref = fields[0][:-1]
+    attributes = {}
+    index = 1
+    while index + 1 < len(fields):
+        attributes[fields[index]] = fields[index + 1]
+        index += 2
+    if "from" in attributes:
+        attributes["from"] = normalize_address(attributes["from"])
+    if "to" in attributes:
+        attributes["to"] = normalize_address(attributes["to"])
+    return pref, attributes
+
+desired_rules = {}
+for index, source in enumerate(hub_sources):
+    desired_rules[str(1890 + index)] = {
+        "from": source,
+        "to": external_ip,
+        "iif": "eth1",
+        "lookup": route_table,
+    }
+desired_rules[str(1890 + len(hub_sources))] = {
+    "from": external_ip,
+    "iif": host_interface,
+    "lookup": route_table,
+}
+
+shown = ip("rule", "show")
+if shown.returncode != 0:
+    raise SystemExit(shown.stderr.strip() or "ip rule show failed")
+actual_rules = {}
+for line in shown.stdout.splitlines():
+    pref, attributes = rule_tokens(line)
+    if pref is not None and pref.isdigit() and 1890 <= int(pref) < 1900:
+        actual_rules[pref] = attributes
+shown_route = ip("route", "show", "table", route_table)
+route_present = False
+if shown_route.returncode == 0:
+    route_present = any(
+        line.strip() == f"default via {router_gateway} dev {uplink_interface}"
+        for line in shown_route.stdout.splitlines()
+    )
+if actual_rules != desired_rules or not route_present:
+    for pref in range(1890, 1900):
+        for _ in range(32):
+            current = ip("rule", "show")
+            if current.returncode != 0:
+                raise SystemExit(current.stderr.strip() or "ip rule show failed")
+            if not any(
+                line.startswith(f"{pref}:") for line in current.stdout.splitlines()
+            ):
+                break
+            deleted = ip("rule", "del", "pref", str(pref))
+            if deleted.returncode != 0:
+                raise SystemExit(deleted.stderr.strip() or f"could not delete ip rule {pref}")
+        else:
+            raise SystemExit(f"could not clear ip rule priority {pref}")
+    result = ip(
+        "route", "replace", "default", "via", router_gateway,
+        "dev", uplink_interface, "table", route_table,
+    )
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "could not install ingress policy route")
+    for index, source in enumerate(hub_sources):
+        outbound_pref = 1890 + index
+        added = ip(
+            "rule", "add", "pref", str(outbound_pref),
+            "iif", "eth1", "from", f"{source}/32", "to", f"{external_ip}/32",
+            "lookup", route_table,
+        )
+        if added.returncode != 0:
+            raise SystemExit(added.stderr.strip() or "could not add outbound ingress policy rule")
+    inbound_pref = 1890 + len(hub_sources)
+    added = ip(
+        "rule", "add", "pref", str(inbound_pref),
+        "iif", host_interface, "from", f"{external_ip}/32",
+        "lookup", route_table,
+    )
+    if added.returncode != 0:
+        raise SystemExit(added.stderr.strip() or "could not add return ingress policy rule")
+PY
+}
+
+caas_preflight_ensure_host_client_snat() {
+    local pool_cidr="$1"
+    local router_source="${CAAS_PROBE_CLIENT_ADDRESS:-192.0.2.2}"
+    local router_interface="${CAAS_PROBE_CLIENT_INTERFACE:-eth1}"
+    local router_pid
+    python3 - "$LAB_EDGE_SUBNET" "$pool_cidr" "$router_source" <<'PY' || return 1
+import ipaddress
+import sys
+
+edge_subnet, pool_cidr, router_source = sys.argv[1:]
+if str(ipaddress.IPv4Network(edge_subnet, strict=True)) != edge_subnet:
+    raise SystemExit(f"invalid lab-edge subnet: {edge_subnet}")
+if str(ipaddress.IPv4Network(pool_cidr, strict=True)) != pool_cidr:
+    raise SystemExit(f"invalid ExternalIPPool CIDR: {pool_cidr}")
+if str(ipaddress.IPv4Address(router_source)) != router_source:
+    raise SystemExit(f"invalid upstream router source address: {router_source}")
+PY
+    router_pid="$(docker inspect -f '{{.State.Pid}}' "$CONTAINERLAB_UPSTREAM_ROUTER")" \
+        || return 1
+    [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    if ! sudo nsenter -t "$router_pid" -n iptables -t nat -C POSTROUTING \
+        -s "$LAB_EDGE_SUBNET" -d "$pool_cidr" -o "$router_interface" \
+        -m comment --comment osac-caas-host-client-snat \
+        -j SNAT --to-source "$router_source" >/dev/null 2>&1; then
+        sudo nsenter -t "$router_pid" -n iptables -t nat -I POSTROUTING 1 \
+            -s "$LAB_EDGE_SUBNET" -d "$pool_cidr" -o "$router_interface" \
+            -m comment --comment osac-caas-host-client-snat \
+            -j SNAT --to-source "$router_source" || return 1
+    fi
+}
+
+caas_preflight_ensure_tenant_api_proxy() {
+    local target_host="$1" target_port="${2:-6443}"
+    local listen_host="$FABRIC_NETNODE_ADDRESS"
+    local listen_port="$CAAS_TENANT_API_PROXY_PORT"
+    local script="$CAAS_TENANT_API_PROXY_SCRIPT"
+    local config="$CAAS_TENANT_API_PROXY_CONFIG"
+    local pid_file="$CAAS_TENANT_API_PROXY_PID_FILE"
+    local desired existing pid changed=false attempt
+    python3 - "$listen_host" "$listen_port" "$target_host" "$target_port" <<'PY' || return 1
+import ipaddress
+import sys
+
+listen_host, listen_port, target_host, target_port = sys.argv[1:]
+for value in (listen_host, target_host):
+    if str(ipaddress.IPv4Address(value)) != value:
+        raise SystemExit(f"invalid API proxy address: {value}")
+for value in (listen_port, target_port):
+    if not value.isdigit() or not 1 <= int(value) <= 65535:
+        raise SystemExit(f"invalid API proxy port: {value}")
+PY
+    docker exec -i "$CONTAINERLAB_NET_NODE" sh -c '
+set -eu
+script="$1"
+candidate="${script}.tmp.$$"
+trap "rm -f \"$candidate\"" EXIT
+cat >"$candidate"
+chmod 0700 "$candidate"
+mv "$candidate" "$script"
+' sh "$script" <<'PROXY'
+#!/usr/bin/env python3
+import argparse
+import os
+import pathlib
+import signal
+import socket
+import threading
+
+
+def relay(source, destination):
+    try:
+        while True:
+            data = source.recv(65536)
+            if not data:
+                return
+            destination.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for endpoint in (source, destination):
+            try:
+                endpoint.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                endpoint.close()
+            except OSError:
+                pass
+
+
+def handle(client, target):
+    try:
+        upstream = socket.create_connection(target, timeout=5)
+    except OSError:
+        client.close()
+        return
+    upstream.settimeout(None)
+    client.settimeout(None)
+    threading.Thread(target=relay, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=relay, args=(upstream, client), daemon=True).start()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--listen-host", required=True)
+    parser.add_argument("--listen-port", type=int, required=True)
+    parser.add_argument("--target-host", required=True)
+    parser.add_argument("--target-port", type=int, required=True)
+    parser.add_argument("--pidfile", required=True)
+    config = parser.parse_args()
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((config.listen_host, config.listen_port))
+    listener.listen(128)
+    pid_path = pathlib.Path(config.pidfile)
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = pid_path.with_name(pid_path.name + ".tmp")
+    temporary.write_text(f"{os.getpid()}\n")
+    temporary.chmod(0o600)
+    os.replace(temporary, pid_path)
+    stopping = threading.Event()
+
+    def stop(_signum, _frame):
+        stopping.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    listener.settimeout(0.5)
+    try:
+        while not stopping.is_set():
+            try:
+                client, _address = listener.accept()
+            except socket.timeout:
+                continue
+            threading.Thread(
+                target=handle,
+                args=(client, (config.target_host, config.target_port)),
+                daemon=True,
+            ).start()
+    finally:
+        listener.close()
+        try:
+            pid_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
+PROXY
+    desired="$(jq -cn --arg listen_host "$listen_host" \
+        --argjson listen_port "$listen_port" \
+        --arg target_host "$target_host" \
+        --argjson target_port "$target_port" \
+        '{listen_host:$listen_host,listen_port:$listen_port,
+          target_host:$target_host,target_port:$target_port}')" || return 1
+    existing="$(docker exec "$CONTAINERLAB_NET_NODE" cat "$config" 2>/dev/null || true)"
+    pid="$(docker exec "$CONTAINERLAB_NET_NODE" cat "$pid_file" 2>/dev/null || true)"
+    if [[ "$existing" == "$desired" && "$pid" =~ ^[1-9][0-9]*$ ]] \
+        && docker exec "$CONTAINERLAB_NET_NODE" sh -c '
+            kill -0 "$1" 2>/dev/null || exit 1
+            cmdline="$(tr "\0" " " <"/proc/$1/cmdline" 2>/dev/null || true)"
+            case "$cmdline" in *caas-tenant-api-proxy.py*) exit 0 ;; esac
+            exit 1
+        ' sh "$pid"; then
+        return 0
+    fi
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        docker exec "$CONTAINERLAB_NET_NODE" kill -TERM "$pid" >/dev/null 2>&1 || true
+        for ((attempt = 1; attempt <= 20; attempt++)); do
+            docker exec "$CONTAINERLAB_NET_NODE" kill -0 "$pid" >/dev/null 2>&1 || {
+                changed=true
+                break
+            }
+            sleep 0.25
+        done
+        if [[ "$changed" == false ]]; then
+            docker exec "$CONTAINERLAB_NET_NODE" kill -KILL "$pid" >/dev/null 2>&1 || true
+        fi
+    fi
+    printf '%s\n' "$desired" | docker exec -i "$CONTAINERLAB_NET_NODE" sh -c '
+      set -eu
+      umask 077
+      cat >"$1.tmp"
+      mv "$1.tmp" "$1"
+    ' sh "$config" || return 1
+    docker exec "$CONTAINERLAB_NET_NODE" rm -f "$pid_file" >/dev/null 2>&1 || true
+    docker exec -d "$CONTAINERLAB_NET_NODE" python3 "$script" \
+        --listen-host "$listen_host" --listen-port "$listen_port" \
+        --target-host "$target_host" --target-port "$target_port" \
+        --pidfile "$pid_file" >/dev/null 2>&1 || return 1
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+            "$pid_file" "$listen_host" "$listen_port" <<'PY' >/dev/null 2>&1
+import pathlib
+import socket
+import sys
+
+pid_file, host, port = sys.argv[1:]
+pid = int(pathlib.Path(pid_file).read_text().strip())
+import os
+os.kill(pid, 0)
+connection = socket.create_connection((host, int(port)), timeout=1)
+connection.close()
+PY
+        then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
+caas_preflight_ensure_tenant_api_dnat() {
+    local subnet_id="$1" api_ip="$2" api_port="${3:-6443}"
+    local proxy_host="$FABRIC_NETNODE_ADDRESS"
+    local proxy_port="$CAAS_TENANT_API_PROXY_PORT"
+    local identity vn_uid namespace
+    identity="$(caas_preflight_tenant_dhcp_identity "$subnet_id")" || return 1
+    vn_uid="$(sed -n '1p' <<<"$identity")"
+    [[ -n "$vn_uid" ]] || return 1
+    namespace="$(caas_preflight_tenant_namespace "$vn_uid")" || return 1
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$namespace" "$api_ip" "$api_port" "$proxy_host" "$proxy_port" <<'PY' || return 1
+import ipaddress
+import shlex
+import subprocess
+import sys
+
+namespace, api_ip, api_port, proxy_host, proxy_port = sys.argv[1:]
+if str(ipaddress.IPv4Address(api_ip)) != api_ip:
+    raise SystemExit(f"invalid API ExternalIP: {api_ip}")
+if str(ipaddress.IPv4Address(proxy_host)) != proxy_host:
+    raise SystemExit(f"invalid API proxy address: {proxy_host}")
+for value in (api_port, proxy_port):
+    if not value.isdigit() or not 1 <= int(value) <= 65535:
+        raise SystemExit(f"invalid API proxy port: {value}")
+marker = "osac-caas-tenant-api-proxy"
+desired = [
+    "-d", f"{api_ip}/32", "-p", "tcp", "--dport", api_port,
+    "-m", "comment", "--comment", marker,
+    "-j", "DNAT", "--to-destination", f"{proxy_host}:{proxy_port}",
+]
+
+def iptables(*arguments):
+    return subprocess.run(
+        ["ip", "netns", "exec", namespace, "iptables", "-t", "nat", *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+def existing_rules():
+    result = iptables("-S", "PREROUTING")
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "iptables -S PREROUTING failed")
+    rules = []
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+        if fields[:2] == ["-A", "PREROUTING"] and marker in fields:
+            rules.append(fields[2:])
+    return rules
+
+existing = existing_rules()
+if len(existing) == 1 and iptables("-C", "PREROUTING", *desired).returncode == 0:
+    raise SystemExit(0)
+for rule in existing:
+    result = iptables("-D", "PREROUTING", *rule)
+    if result.returncode != 0:
+        raise SystemExit(result.stderr.strip() or "could not delete API DNAT rule")
+result = iptables("-I", "PREROUTING", "1", *desired)
+if result.returncode != 0:
+    raise SystemExit(result.stderr.strip() or "could not insert API DNAT rule")
+PY
+}
+
+caas_preflight_ensure_tenant_dns_record() {
+    local host="$1" address="$2"
+    local config_path="/etc/agentless-net/caas-tenant-dnsmasq.conf"
+    local pid_file="/run/osac-caas-tenant-dnsmasq.pid"
+    local changed attempt
+    changed="$(docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$config_path" "$host" "$address" <<'PY'
+import ipaddress
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+path = pathlib.Path(sys.argv[1])
+host = sys.argv[2].strip().lower().rstrip(".")
+address = sys.argv[3]
+if not re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", host) or ".." in host:
+    raise SystemExit(f"invalid DNS record hostname: {host!r}")
+if str(ipaddress.IPv4Address(address)) != address:
+    raise SystemExit(f"invalid DNS record address: {address}")
+try:
+    content = path.read_text(encoding="ascii")
+except FileNotFoundError:
+    raise SystemExit(f"CaaS tenant resolver configuration {path} is missing")
+line = f"host-record={host},{address}"
+if line in content.splitlines():
+    print("unchanged")
+    raise SystemExit(0)
+if content and not content.endswith("\n"):
+    content += "\n"
+content += line + "\n"
+descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.record.", dir=path.parent)
+try:
+    os.fchmod(descriptor, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    subprocess.run(
+        ["dnsmasq", "--test", f"--conf-file={temporary}"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.replace(temporary, path)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+print("changed")
+PY
+)" || return 1
+    if [[ "$changed" == unchanged ]]; then
+        return 0
+    fi
+    [[ "$changed" == changed ]] || return 1
+    caas_preflight_stop_tenant_dns "$pid_file" || return 1
+    docker exec -d "$CONTAINERLAB_NET_NODE" dnsmasq --keep-in-foreground \
+        --conf-file="$config_path" >/dev/null 2>&1 || return 1
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+            "$pid_file" "$FABRIC_DNS_SERVER" "$CAAS_TENANT_DNS_PORT" <<'PY' >/dev/null 2>&1
+import os
+import pathlib
+import socket
+import sys
+
+pid_file, host, port = sys.argv[1:]
+pid = int(pathlib.Path(pid_file).read_text().strip())
+os.kill(pid, 0)
+connection = socket.create_connection((host, int(port)), timeout=1)
+connection.close()
+PY
+        then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
+caas_preflight_ensure_tenant_api_bridge() {
+    local subnet_id="$1" api_ip="$2" api_host="$3" api_int_host="$4"
+    local api_endpoint="$5" api_port="${6:-6443}"
+    [[ -n "$subnet_id" && -n "$api_ip" && -n "$api_host" && -n "$api_int_host" ]] \
+        || return 1
+    [[ -n "$api_endpoint" ]] || return 1
+    caas_preflight_ensure_tenant_api_proxy "$api_endpoint" "$api_port" || return 1
+    caas_preflight_ensure_tenant_api_dnat "$subnet_id" "$api_ip" "$api_port" || return 1
+    caas_preflight_ensure_tenant_dns_record "$api_host" "$api_ip" || return 1
+    caas_preflight_ensure_tenant_dns_record "$api_int_host" "$api_ip" || return 1
+}
+
+caas_preflight_cleanup_tenant_api_bridge() {
+    local subnet_id="${1:-}"
+    local identity vn_uid namespace pid attempt
+    if [[ -n "$subnet_id" ]]; then
+        identity="$(caas_preflight_tenant_dhcp_identity "$subnet_id" 2>/dev/null || true)"
+        if [[ -n "$identity" ]]; then
+            vn_uid="$(sed -n '1p' <<<"$identity")"
+            namespace="$(caas_preflight_tenant_namespace "$vn_uid" 2>/dev/null || true)"
+            if [[ -n "$namespace" ]]; then
+                docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+                    "$namespace" <<'PY' >/dev/null 2>&1 || true
+import shlex
+import subprocess
+import sys
+
+namespace = sys.argv[1]
+marker = "osac-caas-tenant-api-proxy"
+result = subprocess.run(
+    ["ip", "netns", "exec", namespace, "iptables", "-t", "nat", "-S", "PREROUTING"],
+    check=False,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+if result.returncode == 0:
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+        if fields[:2] == ["-A", "PREROUTING"] and marker in fields:
+            subprocess.run(
+                ["ip", "netns", "exec", namespace, "iptables", "-t", "nat", "-D", "PREROUTING", *fields[2:]],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+PY
+            fi
+        fi
+    fi
+    pid="$(docker exec "$CONTAINERLAB_NET_NODE" cat "$CAAS_TENANT_API_PROXY_PID_FILE" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        docker exec "$CONTAINERLAB_NET_NODE" kill -TERM "$pid" >/dev/null 2>&1 || true
+        for ((attempt = 1; attempt <= 20; attempt++)); do
+            docker exec "$CONTAINERLAB_NET_NODE" kill -0 "$pid" >/dev/null 2>&1 || break
+            sleep 0.25
+        done
+        docker exec "$CONTAINERLAB_NET_NODE" kill -KILL "$pid" >/dev/null 2>&1 || true
+    fi
+    docker exec "$CONTAINERLAB_NET_NODE" rm -f \
+        "$CAAS_TENANT_API_PROXY_CONFIG" "$CAAS_TENANT_API_PROXY_PID_FILE" \
+        "$CAAS_TENANT_API_PROXY_SCRIPT" >/dev/null 2>&1 || true
+}
+
+caas_preflight_assisted_service_host() {
+    local route_json host attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if route_json="$(oc get route assisted-service -n multicluster-engine -o json 2>/dev/null)" \
+            && host="$(jq -er '.spec.host | select(type == "string" and length > 0)' \
+                <<<"$route_json" 2>/dev/null)" \
+            && jq -e --arg host "$host" '
+              any(.status.ingress[]?;
+                .host == $host
+                and any(.conditions[]?; .type == "Admitted" and .status == "True"))' \
+                <<<"$route_json" >/dev/null 2>&1; then
+            printf '%s\n' "$host"
+            return 0
+        fi
+        sleep 2
+    done
+    printf 'ERROR: Assisted Service Route is not admitted in multicluster-engine\n' >&2
+    return 1
+}
+
+caas_preflight_stop_edge_proxy() {
+    local script="$1" pid_file="$2" pid attempt alive
+    local -a candidates=()
+    if [[ -f "$pid_file" ]]; then
+        pid="$(cat "$pid_file" 2>/dev/null || true)"
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && candidates+=("$pid")
+    fi
+    while IFS= read -r pid; do
+        [[ -n "$pid" && "$pid" =~ ^[1-9][0-9]*$ ]] && candidates+=("$pid")
+    done < <(pgrep -f -- "python3 ${script}" 2>/dev/null || true)
+    for pid in "${candidates[@]}"; do
+        [[ "$pid" != "$$" ]] || continue
+        [[ -r "/proc/${pid}/cmdline" ]] || continue
+        if ! tr '\0' ' ' <"/proc/${pid}/cmdline" | grep -Fq -- "$script"; then
+            continue
+        fi
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+        alive=false
+        for pid in "${candidates[@]}"; do
+            [[ "$pid" != "$$" && -r "/proc/${pid}/cmdline" ]] || continue
+            if bmaas_process_running "$pid" 2>/dev/null; then
+                alive=true
+            fi
+        done
+        [[ "$alive" == true ]] || break
+        sleep 0.25
+    done
+    for pid in "${candidates[@]}"; do
+        [[ -r "/proc/${pid}/cmdline" ]] || continue
+        if bmaas_process_running "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -f "$pid_file"
+}
+
+caas_preflight_write_edge_proxy_script() {
+    local script="$1" tmp
+    tmp="${script}.tmp.$$"
+    cat >"$tmp" <<'PROXY_PY'
+#!/usr/bin/env python3
+"""Minimal TLS passthrough proxy for the lab Assisted Service preflight."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import pathlib
+import re
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+
+
+def log_line(log_file, message: str) -> None:
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(log_file, "a", encoding="utf-8") as stream:
+        stream.write(f"{stamp} {message}\n")
+        stream.flush()
+
+
+def recv_exact(connection: socket.socket, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        chunk = connection.recv(count - len(chunks))
+        if not chunk:
+            raise ValueError("connection closed during TLS hello")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def parse_sni(handshake: bytes) -> str | None:
+    if len(handshake) < 4 or handshake[0] != 1:
+        raise ValueError("not a TLS ClientHello")
+    message_len = int.from_bytes(handshake[1:4], "big")
+    if len(handshake) < 4 + message_len:
+        raise ValueError("incomplete TLS ClientHello")
+    body = handshake[4:4 + message_len]
+    offset = 0
+
+    def take(count: int) -> bytes:
+        nonlocal offset
+        if offset + count > len(body):
+            raise ValueError("truncated TLS ClientHello")
+        value = body[offset:offset + count]
+        offset += count
+        return value
+
+    take(2 + 32)
+    take(take(1)[0])
+    take(int.from_bytes(take(2), "big"))
+    take(take(1)[0])
+    if offset >= len(body):
+        return None
+    extensions_len = int.from_bytes(take(2), "big")
+    extensions_end = offset + extensions_len
+    if extensions_end > len(body):
+        raise ValueError("invalid TLS extensions length")
+    while offset + 4 <= extensions_end:
+        extension_type = int.from_bytes(take(2), "big")
+        extension_len = int.from_bytes(take(2), "big")
+        if offset + extension_len > extensions_end:
+            raise ValueError("truncated TLS extension")
+        payload = take(extension_len)
+        if extension_type != 0:
+            continue
+        if len(payload) < 2:
+            raise ValueError("truncated TLS server name extension")
+        names_len = int.from_bytes(payload[:2], "big")
+        if 2 + names_len > len(payload):
+            raise ValueError("invalid TLS server name extension")
+        position = 2
+        while position + 3 <= 2 + names_len:
+            name_type = payload[position]
+            name_len = int.from_bytes(payload[position + 1:position + 3], "big")
+            position += 3
+            if position + name_len > len(payload):
+                raise ValueError("truncated TLS server name")
+            name = payload[position:position + name_len]
+            position += name_len
+            if name_type == 0:
+                return name.decode("ascii").rstrip(".").lower()
+        return None
+    return None
+
+
+def read_client_hello(connection: socket.socket) -> tuple[bytes, str | None]:
+    raw = bytearray()
+    handshake = bytearray()
+    for _ in range(8):
+        header = recv_exact(connection, 5)
+        if header[0] != 0x16:
+            raise ValueError("not a TLS handshake record")
+        length = int.from_bytes(header[3:5], "big")
+        if length <= 0 or length > 18432:
+            raise ValueError("invalid TLS record length")
+        payload = recv_exact(connection, length)
+        raw.extend(header)
+        raw.extend(payload)
+        handshake.extend(payload)
+        if len(handshake) >= 4:
+            message_len = int.from_bytes(handshake[1:4], "big")
+            if len(handshake) >= 4 + message_len:
+                if handshake[0] != 1:
+                    raise ValueError("not a TLS ClientHello")
+                return bytes(raw), parse_sni(bytes(handshake[:4 + message_len]))
+        if len(handshake) > 32768:
+            break
+    raise ValueError("incomplete TLS ClientHello")
+
+
+def relay(left: socket.socket, right: socket.socket) -> None:
+    sockets = [left, right]
+    try:
+        while True:
+            readable, _, _ = select.select(sockets, [], [])
+            if not readable:
+                return
+            for source in readable:
+                destination = right if source is left else left
+                data = source.recv(65536)
+                if not data:
+                    return
+                destination.sendall(data)
+    finally:
+        for endpoint in (left, right):
+            try:
+                endpoint.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def handle_connection(connection: socket.socket, address: tuple[str, int], config, log_file) -> None:
+    source = f"{address[0]}:{address[1]}"
+    try:
+        connection.settimeout(10)
+        if address[0] != config.allow_source:
+            log_line(log_file, f"src={source} action=reject reason=source")
+            return
+        try:
+            initial, sni = read_client_hello(connection)
+        except (OSError, ValueError) as error:
+            log_line(log_file, f"src={source} action=reject reason=tls detail={str(error)[:80]}")
+            return
+        safe_sni = re.sub(r"[^A-Za-z0-9._-]", "_", sni or "-")
+        if sni not in config.allow_sni:
+            log_line(log_file, f"src={source} sni={safe_sni} action=reject reason=hostname")
+            return
+        try:
+            upstream = socket.create_connection(
+                (config.target_host, config.target_port), timeout=10
+            )
+        except OSError as error:
+            log_line(log_file, f"src={source} sni={safe_sni} action=reject reason=backend detail={str(error)[:80]}")
+            return
+        log_line(
+            log_file,
+            f"src={source} sni={safe_sni} action=allow target={config.target_host}:{config.target_port}",
+        )
+        upstream.sendall(initial)
+        connection.settimeout(None)
+        upstream.settimeout(None)
+        relay(connection, upstream)
+    except OSError:
+        pass
+    finally:
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--listen-host", required=True)
+    parser.add_argument("--listen-port", type=int, required=True)
+    parser.add_argument("--allow-source", required=True)
+    parser.add_argument("--allow-sni", action="append", required=True)
+    parser.add_argument("--target-host", required=True)
+    parser.add_argument("--target-port", type=int, required=True)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--pidfile", required=True)
+    config = parser.parse_args()
+    config.allow_sni = sorted({
+        value.rstrip(".").lower() for value in config.allow_sni if value.strip()
+    })
+    if not config.allow_sni:
+        print("at least one --allow-sni value is required", file=sys.stderr)
+        return 1
+    pathlib.Path(config.log).parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(config.log, 0o600) if os.path.exists(config.log) else None
+    pathlib.Path(config.log).touch(mode=0o600, exist_ok=True)
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind((config.listen_host, config.listen_port))
+        listener.listen(128)
+    except OSError as error:
+        log_line(config.log, f"action=startup-error detail={str(error)[:120]}")
+        return 1
+    pid_file = pathlib.Path(config.pidfile)
+    pid_tmp = pid_file.with_name(pid_file.name + ".tmp")
+    pid_tmp.write_text(f"{os.getpid()}\n")
+    pid_tmp.chmod(0o600)
+    os.replace(pid_tmp, pid_file)
+
+    stopping = threading.Event()
+    def stop_handler(_signum, _frame):
+        stopping.set()
+    signal.signal(signal.SIGTERM, stop_handler)
+    signal.signal(signal.SIGINT, stop_handler)
+    log_line(
+        config.log,
+        f"action=listening listen={config.listen_host}:{config.listen_port} "
+        f"allow_source={config.allow_source} allow_sni={','.join(config.allow_sni)} "
+        f"target={config.target_host}:{config.target_port}",
+    )
+    try:
+        while not stopping.is_set():
+            readable, _, _ = select.select([listener], [], [], 0.5)
+            if not readable:
+                continue
+            connection, address = listener.accept()
+            threading.Thread(
+                target=handle_connection,
+                args=(connection, address, config, config.log),
+                daemon=True,
+            ).start()
+    finally:
+        listener.close()
+        try:
+            if pid_file.read_text().strip() == str(os.getpid()):
+                pid_file.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PROXY_PY
+    chmod 0700 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$script"
+}
+
+caas_preflight_edge_proxy_running() {
+    local script="$1" pid_file="$2" pid
+    [[ -f "$pid_file" ]] || return 1
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    bmaas_process_running "$pid" || return 1
+    [[ -r "/proc/${pid}/cmdline" ]] || return 1
+    tr '\0' ' ' <"/proc/${pid}/cmdline" | grep -Fq -- "$script"
+}
+
+caas_preflight_ensure_edge_proxy() {
+    local listen_host="$1" allow_source="$2" allow_sni="$3"
+    local target_host="$4" target_port="$5"
+    shift 5
+    local state_dir="$CAAS_ASSISTED_EDGE_STATE_DIR"
+    local script="${state_dir}/caas-assisted-edge-proxy.py"
+    local pid_file="${state_dir}/caas-assisted-edge.pid"
+    local log_file="${state_dir}/caas-assisted-edge.log"
+    local config_file="${state_dir}/caas-assisted-edge.config.json"
+    local desired_config router_pid python_bin setsid_bin attempt allowed_snis sni
+    local -a sni_args=()
+    mkdir -p "$state_dir" || return 1
+    chmod 0700 "$state_dir" || return 1
+    allowed_snis="$(printf '%s\n' "$allow_sni" "$@" \
+        | jq -R 'gsub("^\\s+|\\s+$"; "") | ascii_downcase | sub("\\.+$"; "") | select(length > 0)' \
+        | jq -s 'unique')" || return 1
+    (( $(jq 'length' <<<"$allowed_snis") >= 1 )) \
+        || { printf 'ERROR: the CaaS edge proxy requires at least one exact SNI hostname\n' >&2; return 1; }
+    while IFS= read -r sni; do
+        [[ -n "$sni" ]] && sni_args+=(--allow-sni "$sni")
+    done < <(jq -r '.[]' <<<"$allowed_snis")
+    caas_preflight_write_edge_proxy_script "$script" || return 1
+    local script_sha
+    script_sha="$(sha256sum "$script" | awk '{print $1}')" || return 1
+    desired_config="$(jq -cn --arg listen_host "$listen_host" \
+        --arg listen_port "$CAAS_ASSISTED_EDGE_PORT" \
+        --arg allow_source "$allow_source" --argjson allow_sni "$allowed_snis" \
+        --arg target_host "$target_host" --arg target_port "$target_port" \
+        --arg script_sha "$script_sha" '
+        {listen_host:$listen_host, listen_port:($listen_port|tonumber),
+         allow_source:$allow_source, allow_sni:$allow_sni,
+         target_host:$target_host, target_port:($target_port|tonumber),
+         script_sha:$script_sha}')" \
+        || return 1
+    if caas_preflight_edge_proxy_running "$script" "$pid_file" \
+        && [[ -f "$config_file" && "$(cat "$config_file" 2>/dev/null || true)" == "$desired_config" ]]; then
+        info "Reusing CaaS Assisted Service edge proxy on ${listen_host}:${CAAS_ASSISTED_EDGE_PORT}."
+        return 0
+    fi
+    caas_preflight_stop_edge_proxy "$script" "$pid_file" || return 1
+    printf '%s\n' "$desired_config" >"$config_file" || return 1
+    chmod 0600 "$config_file" || return 1
+    router_pid="$(docker inspect -f '{{.State.Pid}}' "$CONTAINERLAB_UPSTREAM_ROUTER")" \
+        || return 1
+    [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    python_bin="$(command -v python3)" || return 1
+    setsid_bin="$(command -v setsid)" || return 1
+    sudo nsenter -t "$router_pid" -n -- "$setsid_bin" --fork "$python_bin" "$script" \
+        --listen-host "$listen_host" --listen-port "$CAAS_ASSISTED_EDGE_PORT" \
+        --allow-source "$allow_source" "${sni_args[@]}" \
+        --target-host "$target_host" --target-port "$target_port" \
+        --log "$log_file" --pidfile "$pid_file" </dev/null >>"$log_file" 2>&1 \
+        || return 1
+    for ((attempt = 1; attempt <= 50; attempt++)); do
+        if caas_preflight_edge_proxy_running "$script" "$pid_file" \
+            && grep -Fq "action=listening listen=${listen_host}:${CAAS_ASSISTED_EDGE_PORT}" "$log_file" 2>/dev/null; then
+            info "Started CaaS Assisted Service edge proxy on ${listen_host}:${CAAS_ASSISTED_EDGE_PORT}."
+            return 0
+        fi
+        sleep 0.2
+    done
+    [[ -f "$log_file" ]] && tail -n 20 "$log_file" >&2 || true
+    printf 'ERROR: CaaS Assisted Service edge proxy did not start on %s:%s\n' \
+        "$listen_host" "$CAAS_ASSISTED_EDGE_PORT" >&2
+    return 1
+}
+
+caas_preflight_stop_tenant_dns() {
+    local pid_file="$1" pid attempt alive
+    pid="$(docker exec "$CONTAINERLAB_NET_NODE" cat "$pid_file" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] \
+        && docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+            'cmdline="$(tr "\0" " " <"/proc/$1/cmdline" 2>/dev/null || true)"; printf "%s" "$cmdline" | grep -Fq -- "caas-tenant-dnsmasq.conf"' sh "$pid" 2>/dev/null; then
+        docker exec "$CONTAINERLAB_NET_NODE" kill -TERM "$pid" 2>/dev/null || true
+        for ((attempt = 1; attempt <= 20; attempt++)); do
+            if ! docker exec "$CONTAINERLAB_NET_NODE" kill -0 "$pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.25
+        done
+        docker exec "$CONTAINERLAB_NET_NODE" kill -KILL "$pid" 2>/dev/null || true
+    fi
+    docker exec "$CONTAINERLAB_NET_NODE" rm -f "$pid_file" || return 1
+}
+
+caas_preflight_ensure_tenant_dns() {
+    local assisted_host="$1" edge_address="$2" host_interface="$3"
+    shift 3
+    local conf_content conf_path pid_file log_file existing desired hosts_json host_records
+    conf_path="/etc/agentless-net/caas-tenant-dnsmasq.conf"
+    pid_file="/run/osac-caas-tenant-dnsmasq.pid"
+    log_file="/run/osac-caas-tenant-dnsmasq.log"
+    hosts_json="$(printf '%s\n' "$assisted_host" "$@" \
+        | jq -R 'gsub("^\\s+|\\s+$"; "") | ascii_downcase | sub("\\.+$"; "") | select(length > 0)' \
+        | jq -s 'unique')" || return 1
+    host_records="$(jq -r --arg edge "$edge_address" '.[] | "host-record=\(.),\($edge)"' \
+        <<<"$hosts_json")" || return 1
+    desired="$(cat <<EOF
+# OSAC CaaS tenant resolver for hub management endpoints
+port=${CAAS_TENANT_DNS_PORT}
+listen-address=${FABRIC_DNS_SERVER}
+bind-interfaces
+no-hosts
+no-resolv
+server=${FABRIC_DNS_SERVER}#53
+${host_records}
+pid-file=${pid_file}
+log-facility=${log_file}
+cache-size=0
+EOF
+)"
+    existing="$(docker exec "$CONTAINERLAB_NET_NODE" cat "$conf_path" 2>/dev/null || true)"
+    if [[ "$existing" != "$desired" ]] \
+        || ! docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+            'pid="$(cat "$1" 2>/dev/null || true)"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null' \
+            sh "$pid_file" >/dev/null 2>&1; then
+        caas_preflight_stop_tenant_dns "$pid_file" || return 1
+        printf '%s\n' "$desired" | docker exec -i "$CONTAINERLAB_NET_NODE" sh -c '
+          set -eu
+          conf="$1"
+          candidate="${conf}.candidate"
+          umask 077
+          cat >"$candidate"
+          dnsmasq --test --conf-file="$candidate" >/dev/null
+          mv "$candidate" "$conf"
+          chmod 0600 "$conf"
+        ' sh "$conf_path" || return 1
+        docker exec -d "$CONTAINERLAB_NET_NODE" dnsmasq --keep-in-foreground \
+            --conf-file="$conf_path" >/dev/null 2>&1 || return 1
+        local attempt
+        for ((attempt = 1; attempt <= 30; attempt++)); do
+            if docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+                'pid="$(cat "$1" 2>/dev/null || true)"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null' \
+                sh "$pid_file" >/dev/null 2>&1 \
+                && docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+                    "$FABRIC_DNS_SERVER" "$CAAS_TENANT_DNS_PORT" <<'PY' >/dev/null 2>&1
+import socket
+import sys
+server, port = sys.argv[1], int(sys.argv[2])
+sock = socket.create_connection((server, port), timeout=2)
+sock.close()
+PY
+            then
+                break
+            fi
+            sleep 0.2
+        done
+        if ! docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+            "$FABRIC_DNS_SERVER" "$CAAS_TENANT_DNS_PORT" <<'PY' >/dev/null 2>&1
+import socket
+import sys
+server, port = sys.argv[1], int(sys.argv[2])
+sock = socket.create_connection((server, port), timeout=2)
+sock.close()
+PY
+        then
+            printf 'ERROR: CaaS tenant resolver did not start on %s:%s\n' \
+                "$FABRIC_DNS_SERVER" "$CAAS_TENANT_DNS_PORT" >&2
+            return 1
+        fi
+        info "Started CaaS tenant resolver on ${FABRIC_DNS_SERVER}:${CAAS_TENANT_DNS_PORT}."
+    else
+        info "Reusing CaaS tenant resolver on ${FABRIC_DNS_SERVER}:${CAAS_TENANT_DNS_PORT}."
+    fi
+
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$host_interface" "$FABRIC_DNS_SERVER" "$CAAS_TENANT_DNS_PORT" <<'PY' || return 1
+import shlex
+import subprocess
+import sys
+
+interface, server, port = sys.argv[1:]
+output = subprocess.check_output(
+    ["iptables", "-t", "nat", "-S", "PREROUTING"], text=True
+)
+for line in output.splitlines():
+    if "osac-caas-tenant-dns" not in line:
+        continue
+    fields = shlex.split(line)
+    if fields[:2] != ["-A", "PREROUTING"]:
+        continue
+    subprocess.run(["iptables", "-t", "nat", "-D", "PREROUTING", *fields[2:]], check=True)
+for protocol in ("udp", "tcp"):
+    subprocess.run([
+        "iptables", "-t", "nat", "-I", "PREROUTING", "1",
+        "-i", interface, "-p", protocol, "--dport", "53",
+        "-m", "comment", "--comment", "osac-caas-tenant-dns",
+        "-j", "DNAT", "--to-destination", f"{server}:{port}",
+    ], check=True)
+PY
+    docker exec "$CONTAINERLAB_NET_NODE" sh -c \
+        'nslookup -type=A "$1" "$2" 2>/dev/null | grep -Fqw "$3"' \
+        sh "$assisted_host" "$FABRIC_DNS_SERVER" "$FABRIC_HUB_ADDRESS" \
+        || { printf 'ERROR: The provisioning resolver no longer resolves Assisted Service to %s\n' \
+            "$FABRIC_HUB_ADDRESS" >&2; return 1; }
+}
+
+caas_preflight_write_edge_state() {
+    local listen_host="$1" external_ip="$2" assisted_host="$3" host_interface="$4"
+    local target_host="$5" target_port="$6" extra_json="${7:-[]}" state_file tmp
+    state_file="${CAAS_ASSISTED_EDGE_STATE_DIR}/caas-assisted-edge.state.json"
+    tmp="${state_file}.tmp.$$"
+    mkdir -p "$CAAS_ASSISTED_EDGE_STATE_DIR" || return 1
+    chmod 0700 "$CAAS_ASSISTED_EDGE_STATE_DIR" || return 1
+    jq -n --arg listen_host "$listen_host" --arg external_ip "$external_ip" \
+        --arg assisted_host "$assisted_host" --arg host_interface "$host_interface" \
+        --arg target_host "$target_host" --arg target_port "$target_port" \
+        --argjson extra_hosts "$extra_json" '
+      {listen_host:$listen_host, external_ip:$external_ip,
+       assisted_host:$assisted_host, host_interface:$host_interface,
+       target_host:$target_host, target_port:($target_port|tonumber),
+       extra_hosts:$extra_hosts}' >"$tmp" || return 1
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$state_file"
+}
+
+caas_assisted_service_publish_hub_host() {
+    local host="${1:-}"
+    local state_file="${CAAS_ASSISTED_EDGE_STATE_DIR}/caas-assisted-edge.state.json"
+    [[ -f "$state_file" ]] || return 0
+    [[ -n "$host" ]] || return 1
+    local listen_host external_ip assisted_host host_interface target_host target_port
+    local extra_json previous_extra_json item
+    local -a extra_hosts=()
+    listen_host="$(jq -er '.listen_host' "$state_file")" || return 1
+    external_ip="$(jq -er '.external_ip' "$state_file")" || return 1
+    assisted_host="$(jq -er '.assisted_host' "$state_file")" || return 1
+    host_interface="$(jq -er '.host_interface' "$state_file")" || return 1
+    target_host="$(jq -er '.target_host' "$state_file")" || return 1
+    target_port="$(jq -er '.target_port' "$state_file")" || return 1
+    previous_extra_json="$(jq -ce '.extra_hosts // []' "$state_file")" || return 1
+    extra_json="$(jq -ce --arg host "$host" '
+      ($host | gsub("^\\s+|\\s+$"; "") | ascii_downcase | sub("\\.+$"; "")) as $hostname
+      | if ($hostname | length) == 0 then error("empty hub management hostname")
+        elif ($hostname | test("[\\s/]")) then error("invalid hub management hostname")
+        else ((.extra_hosts // []) + [$hostname]) | unique end' \
+        "$state_file")" || return 1
+    [[ "$extra_json" != "$previous_extra_json" ]] || return 0
+    while IFS= read -r item; do
+        [[ -n "$item" ]] && extra_hosts+=("$item")
+    done < <(jq -r '.[]' <<<"$extra_json")
+    caas_preflight_ensure_edge_proxy "$listen_host" "$external_ip" "$assisted_host" \
+        "$target_host" "$target_port" "${extra_hosts[@]}" || return 1
+    caas_preflight_ensure_tenant_dns "$assisted_host" "$listen_host" "$host_interface" \
+        "${extra_hosts[@]}" || return 1
+    caas_preflight_write_edge_state "$listen_host" "$external_ip" "$assisted_host" \
+        "$host_interface" "$target_host" "$target_port" "$extra_json" || return 1
+    info "Published hub management host ${host} through the CaaS edge proxy."
+}
+
+caas_preflight_assert_backend() {
+    local assisted_host="$1" ca_file="$2" body_file="$3"
+    local router_pid attempt result
+    router_pid="$(docker inspect -f '{{.State.Pid}}' "$CONTAINERLAB_UPSTREAM_ROUTER")" \
+        || return 1
+    [[ "$router_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        rm -f "$body_file"
+        if result="$(sudo nsenter -t "$router_pid" -n -- curl --noproxy '*' \
+            -sS --connect-timeout 3 --max-time 10 --cacert "$ca_file" \
+            --resolve "${assisted_host}:443:${FABRIC_HUB_ADDRESS}" \
+            "https://${assisted_host}/health" -o "$body_file" \
+            -w '%{http_code} %{remote_ip}' 2>/dev/null)" \
+            && [[ "$result" == "200 ${FABRIC_HUB_ADDRESS}" && ! -s "$body_file" ]]; then
+            return 0
+        fi
+        sleep 2
+    done
+    printf 'ERROR: hub Assisted Service backend is not healthy at %s:443 for %s\n' \
+        "$FABRIC_HUB_ADDRESS" "$assisted_host" >&2
+    return 1
+}
+
+caas_preflight_write_attachment_vars() {
+    local subnet_id="$1" api_id="$2" attachment_uid="$3" mac="$4"
+    local task="$5" output_file="$6" subnet_cr manager_name manager_role
+    subnet_cr="$(subnet_cr_json "$subnet_id" "")" || return 1
+    manager_name="$(jq -er '.status.networkManagers.fabric.name
+        | select(type == "string" and length > 0)' <<<"$subnet_cr")" || return 1
+    manager_role="$(jq -er '.status.networkManagers.fabric.ansibleRole
+        | select(type == "string" and length > 0)' <<<"$subnet_cr")" || return 1
+    jq -n --arg namespace "$OSAC_NAMESPACE" --arg api_id "$api_id" \
+        --arg attachment_uid "$attachment_uid" --arg subnet_id "$subnet_id" \
+        --arg mac "${mac,,}" --arg host_name "osac-e2e-a1" --arg task "$task" \
+        --arg manager_name "$manager_name" --arg manager_role "$manager_role" \
+        --argjson subnet_input "$(jq -ce '.status.taskInput' <<<"$subnet_cr")" '
+      {
+        osac_job_vars: {
+          task: $task,
+          manager: {name: $manager_name, type: "fabric", ansible_role: $manager_role},
+          resource: {
+            apiVersion: "osac.openshift.io/v1alpha1",
+            kind: "NetworkAttachment",
+            id: $api_id,
+            metadata: {
+              name: ("baremetalinstance-" + $api_id),
+              namespace: $namespace,
+              uid: $attachment_uid,
+              generation: 1
+            },
+            spec: {
+              target: {kind: "BareMetalInstance", id: $api_id},
+              subnet: $subnet_id
+            }
+          },
+          tenant: $subnet_input.tenant,
+          target: {kind: "BareMetalInstance", id: $api_id, host_name: $host_name},
+          network_attachment: {
+            subnet: $subnet_id,
+            interface: {type: "physical", name: "eth0", mac_address: $mac},
+            security_group_ids: []
+          },
+          virtual_network: $subnet_input.virtual_network,
+          subnet: $subnet_input.resource,
+          ipam: $subnet_input.ipam
+        }
+      }' >"$output_file" || return 1
+    chmod 0600 "$output_file"
+}
+
+caas_preflight_create_probe_client() {
+    local container="$1" link="$2" hook_file="$3"
+    local parent="leaf1-swp2" pid mac
+    ip link show dev "$parent" >/dev/null 2>&1 \
+        || { printf 'ERROR: Containerlab host port %s is missing\n' "$parent" >&2; return 1; }
+    docker image inspect "$CLIENT_IMAGE" >/dev/null 2>&1 || docker pull "$CLIENT_IMAGE" >/dev/null 2>&1 \
+        || { printf 'ERROR: could not obtain DHCP client image %s\n' "$CLIENT_IMAGE" >&2; return 1; }
+    docker run -d --name "$container" \
+        --label io.osac.e2e.runner=vlan-e2e \
+        --label io.osac.e2e.caas-preflight=assisted-service \
+        --label "io.osac.e2e.run-dir=${TEMP_DIR}" \
+        --network none --cap-add NET_ADMIN --cap-add NET_RAW "$CLIENT_IMAGE" \
+        sh -c 'while true; do sleep 3600; done' >/dev/null \
+        || { printf 'ERROR: could not create CaaS preflight DHCP client container\n' >&2; return 1; }
+    sudo ip link add link "$parent" name "$link" type macvlan mode bridge \
+        || { printf 'ERROR: could not create CaaS preflight client link %s on %s\n' "$link" "$parent" >&2; return 1; }
+    pid="$(docker inspect -f '{{.State.Pid}}' "$container")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    sudo ip link set dev "$link" netns "$pid" \
+        || { printf 'ERROR: could not attach CaaS preflight client link to container\n' >&2; return 1; }
+    docker exec "$container" ip link set dev "$link" name eth0 || return 1
+    docker exec "$container" ip link set dev lo up || return 1
+    # The Containerlab veth parent uses a large lab MTU, while the tenant
+    # Subnet path and worker NIC use 1500-byte Ethernet frames. Keep the
+    # synthetic client at the tenant path MTU so TLS ClientHellos are not
+    # dropped as oversized frames after the switch handoff.
+    docker exec "$container" ip link set dev eth0 mtu "$CAAS_PREFLIGHT_CLIENT_MTU" || return 1
+    docker exec "$container" ip link set dev eth0 up || return 1
+    docker exec "$container" mkdir -p /usr/local/sbin || return 1
+    docker cp "$hook_file" "$container:/usr/local/sbin/osac-udhcpc-hook.sh" >/dev/null || return 1
+    docker exec "$container" chmod 0700 /usr/local/sbin/osac-udhcpc-hook.sh || return 1
+    mac="$(docker exec "$container" cat /sys/class/net/eth0/address)" || return 1
+    mac="${mac,,}"
+    [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] \
+        || { printf 'ERROR: could not read CaaS preflight client MAC\n' >&2; return 1; }
+    printf '%s\n' "$mac"
+}
+
+caas_preflight_start_probe_lease() {
+    local container="$1" lease_file="$2" attempt
+    docker exec "$container" rm -f /run/osac-dhcp/lease.json || return 1
+    docker exec -d "$container" udhcpc -f -n -i eth0 \
+        -s /usr/local/sbin/osac-udhcpc-hook.sh -t 60 -T 2 || return 1
+    for ((attempt = 1; attempt <= 45; attempt++)); do
+        if docker exec "$container" test -s /run/osac-dhcp/lease.json; then
+            docker exec "$container" cat /run/osac-dhcp/lease.json >"$lease_file" || return 1
+            if jq -e '.address and .netmask and .router and .mac' "$lease_file" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep 2
+    done
+    printf 'ERROR: CaaS preflight DHCP client did not receive a lease\n' >&2
+    return 1
+}
+
+caas_preflight_validate_lease() {
+    local lease_file="$1" subnet_input_file="$2" mac="$3"
+    local expected_dns="${4:-}"
+    python3 - "$lease_file" "$subnet_input_file" "$mac" "$expected_dns" <<'PY'
+import ipaddress
+import json
+import pathlib
+import sys
+
+lease = json.loads(pathlib.Path(sys.argv[1]).read_text())
+subnet_input = json.loads(pathlib.Path(sys.argv[2]).read_text())
+expected_mac = sys.argv[3].lower()
+expected_dns = sys.argv[4]
+ipam = subnet_input["ipam"]
+network = ipaddress.ip_network(subnet_input["resource"]["spec"]["ipv4Cidr"], strict=True)
+address = ipaddress.IPv4Address(lease["address"])
+gateway = ipaddress.IPv4Address(ipam["gateway_ipv4"])
+physical = [ipaddress.ip_network(value, strict=True) for value in ipam.get("physical_ipv4_cidrs", [])]
+vip = [ipaddress.ip_network(value, strict=True) for value in ipam.get("lb_vip_ipv4_cidrs", [])]
+if address not in network or not any(address in item for item in physical):
+    raise SystemExit(f"preflight lease {address} is outside the Subnet physical ranges")
+if address in [network.network_address, network.broadcast_address, gateway]:
+    raise SystemExit(f"preflight lease {address} conflicts with Subnet reservations")
+if any(address in item for item in vip):
+    raise SystemExit(f"preflight lease {address} overlaps the LB VIP range")
+if lease.get("router") != str(gateway):
+    raise SystemExit(f"preflight lease gateway {lease.get('router')} does not match {gateway}")
+if lease.get("netmask") != str(network.netmask):
+    raise SystemExit(f"preflight lease netmask {lease.get('netmask')} does not match {network.netmask}")
+if str(lease.get("mac", "")).lower() != expected_mac:
+    raise SystemExit("preflight lease MAC does not match the client interface")
+if expected_dns:
+    dns_servers = [item for item in str(lease.get("dns", "")).split() if item]
+    if dns_servers != [expected_dns]:
+        raise SystemExit(
+            f"preflight lease DNS servers {dns_servers} do not match {expected_dns}"
+        )
+PY
+}
+
+caas_preflight_query_provider_lease() {
+    local subnet_id="$1" api_id="$2" attachment_uid="$3" mac="$4"
+    local lease_file="$5" attempt vars_file result_file lease_ip
+    lease_ip="$(jq -er '.address' "$lease_file")" || return 1
+    for ((attempt = 1; attempt <= 10; attempt++)); do
+        vars_file="${TEMP_DIR}/caas-preflight-query-dhcp-${attempt}.json"
+        result_file="${TEMP_DIR}/caas-preflight-query-dhcp-result-${attempt}.json"
+        caas_preflight_write_attachment_vars "$subnet_id" "$api_id" \
+            "$attachment_uid" "$mac" query_dhcp_lease "$vars_file" || return 1
+        if caas_preflight_run_aap_job query_dhcp_lease "$vars_file" "$result_file" \
+            && jq -e --arg ip "$lease_ip" --arg mac "${mac,,}" '
+              .artifacts.osac_result.dhcp_lease.ip_address == $ip
+              and ((.artifacts.osac_result.dhcp_lease.mac_address | ascii_downcase) == $mac)' \
+                "$result_file" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    printf 'ERROR: AAP did not confirm the CaaS preflight DHCP lease for %s\n' "$mac" >&2
+    return 1
+}
+
+caas_preflight_assert_attachment_state() {
+    local api_id="$1" subnet_id="$2" mac="$3" lease_file="$4"
+    local address expected_switch="${CONTAINERLAB_PREFIX}-leaf-1"
+    address="$(jq -er '.address' "$lease_file")" || return 1
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$AGENTLESS_NET_STATE_FILE" "$api_id" "$subnet_id" "$mac" "$address" \
+        "$OSAC_TENANT" "osac-e2e-a1" "$expected_switch" <<'PY'
+import json
+import pathlib
+import sqlite3
+import sys
+
+path, api_id, subnet_id, mac, address, tenant, host_name, expected_switch = sys.argv[1:]
+if not pathlib.Path(path).exists():
+    raise SystemExit("AgentlessNet state database is missing")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    row = connection.execute(
+        "SELECT uid, tenant_id, subnet_uid, host_name, interface_name, "
+        "mac_address, address, phase, payload FROM network_attachments WHERE uid = ?",
+        (api_id,),
+    ).fetchall()
+    if len(row) != 1:
+        raise SystemExit("CaaS preflight NetworkAttachment state entry is missing or duplicated")
+    uid, row_tenant, row_subnet, row_host, row_interface, row_mac, row_address, phase, payload = row[0]
+    row_mac = (row_mac or "").lower()
+    entry = json.loads(payload)
+    entry["api_id"] = uid
+    if not (
+        uid == api_id
+        and row_tenant == tenant
+        and row_subnet == subnet_id
+        and row_host == host_name
+        and row_interface == "eth0"
+        and row_mac == mac.lower()
+        and row_address == address
+        and phase == "ready"
+        and entry.get("uid") == uid
+        and entry.get("api_id") == uid
+    ):
+        raise SystemExit("CaaS preflight NetworkAttachment state does not match its snapshots")
+    ports = entry.get("ports")
+    if not isinstance(ports, list) or not ports:
+        raise SystemExit("CaaS preflight NetworkAttachment has no saved port claims")
+    if len([item for item in ports if isinstance(item, dict) and item.get("selected") is True]) != 1:
+        raise SystemExit("CaaS preflight NetworkAttachment must select exactly one port")
+    port_rows = connection.execute(
+        "SELECT switch_name, port_name FROM network_attachment_ports WHERE attachment_uid = ?",
+        (api_id,),
+    ).fetchall()
+    if port_rows != [(expected_switch, "swp2")]:
+        raise SystemExit("CaaS preflight NetworkAttachment did not claim leaf-1 swp2")
+finally:
+    connection.close()
+PY
+    [[ $? -eq 0 ]] \
+        || { printf 'ERROR: CaaS preflight attachment state verification failed\n' >&2; return 1; }
+}
+
+caas_preflight_assert_attachment_absent() {
+    local api_id="$1"
+    docker exec -i "$CONTAINERLAB_NET_NODE" python3 - \
+        "$AGENTLESS_NET_STATE_FILE" "$api_id" "$OSAC_TENANT" <<'PY'
+import pathlib
+import sqlite3
+import sys
+
+path, api_id, tenant = sys.argv[1:]
+if not pathlib.Path(path).exists():
+    raise SystemExit("AgentlessNet state database is missing")
+connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+try:
+    attach_rows = connection.execute(
+        "SELECT count(*) FROM network_attachments WHERE uid = ?", (api_id,)
+    ).fetchone()[0]
+    port_rows = connection.execute(
+        "SELECT count(*) FROM network_attachment_ports WHERE attachment_uid = ?",
+        (api_id,),
+    ).fetchone()[0]
+    tombstone = connection.execute(
+        "SELECT count(*) FROM deleted_resources "
+        "WHERE kind = 'NetworkAttachment' AND uid = ? AND tenant_id = ?",
+        (api_id, tenant),
+    ).fetchone()[0]
+finally:
+    connection.close()
+if attach_rows != 0 or port_rows != 0 or tombstone != 1:
+    raise SystemExit(
+        f"CaaS preflight NetworkAttachment {api_id} remains claimed or has no delete tombstone"
+    )
+PY
+}
+
+caas_preflight_client_exec() {
+    local container="$1" resolv_file="$2" pid unshare_bin nsenter_bin
+    shift 2
+    pid="$(docker inspect -f '{{.State.Pid}}' "$container")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    unshare_bin="$(command -v unshare)" || return 1
+    nsenter_bin="$(command -v nsenter)" || return 1
+    sudo "$unshare_bin" -m --propagation private /bin/sh -c '
+      mount --bind "$1" /etc/resolv.conf || exit 1
+      shift
+      exec "$@"
+    ' sh "$resolv_file" "$nsenter_bin" -t "$pid" -n -- "$@"
+}
+
+caas_preflight_run_probe() {
+    local state_file="$1" subnet_id="$2" assisted_host="$3" external_ip="$4"
+    local host_interface="$5" ca_file="$6" edge_address="$7"
+    local probe_token container link api_id attachment_uid hook_file resolv_file
+    local mac lease_file subnet_input_file vars_file result_file body_file
+    local log_file log_offset output result subnet_input_json other_host dns_server
+    probe_token="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+    container="osac-6752-caas-preflight-${probe_token}"
+    link="cp-${probe_token:0:6}"
+    api_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    attachment_uid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    hook_file="${TEMP_DIR}/caas-preflight-udhcpc-hook.sh"
+    resolv_file="${TEMP_DIR}/caas-preflight-resolv.conf"
+    lease_file="${TEMP_DIR}/caas-preflight-lease.json"
+    subnet_input_file="${TEMP_DIR}/caas-preflight-subnet-input.json"
+    body_file="${TEMP_DIR}/caas-preflight-health.body"
+    vars_file="${TEMP_DIR}/caas-preflight-apply-vars.json"
+    result_file="${TEMP_DIR}/caas-preflight-apply-result.json"
+    caas_preflight_write_probe_state "$state_file" "$container" "$link" \
+        "$api_id" "$attachment_uid" "$subnet_id" "" || die "Could not record CaaS preflight client state"
+    caas_preflight_write_udhcpc_hook "$hook_file" || die "Could not write CaaS preflight DHCP hook"
+    subnet_input_json="$(caas_preflight_subnet_input_json "$subnet_id")" \
+        || die "Could not read the default Subnet snapshot for the CaaS preflight"
+    printf '%s\n' "$subnet_input_json" >"$subnet_input_file" || die "Could not save Subnet snapshot"
+    chmod 0600 "$subnet_input_file"
+    mac="$(caas_preflight_create_probe_client "$container" "$link" "$hook_file")" \
+        || die "Could not prepare the CaaS preflight DHCP client on leaf-1 swp2"
+    caas_preflight_write_probe_state "$state_file" "$container" "$link" \
+        "$api_id" "$attachment_uid" "$subnet_id" "$mac" \
+        || die "Could not record the CaaS preflight client MAC"
+    caas_preflight_write_attachment_vars "$subnet_id" "$api_id" "$attachment_uid" \
+        "$mac" apply_network_attachment "$vars_file" \
+        || die "Could not build the CaaS preflight NetworkAttachment task input"
+    caas_preflight_run_aap_job apply_network_attachment "$vars_file" "$result_file" \
+        || die "AAP could not attach the CaaS preflight client to the default Subnet"
+    caas_preflight_ensure_tenant_dhcp_dns "$subnet_id" "$FABRIC_DNS_SERVER" \
+        || die "Could not advertise the CaaS tenant resolver over DHCP"
+    caas_preflight_start_probe_lease "$container" "$lease_file" \
+        || die "CaaS preflight DHCP client did not obtain a lease"
+    caas_preflight_validate_lease "$lease_file" "$subnet_input_file" "$mac" \
+        "$FABRIC_DNS_SERVER" \
+        || die "CaaS preflight DHCP lease does not match the default Subnet"
+    dns_server="$(jq -er '.dns
+        | split(" ")
+        | map(select(length > 0))
+        | if length == 1 then .[0] else empty end' "$lease_file")" \
+        || die "CaaS preflight DHCP lease did not advertise one DNS server"
+    caas_preflight_write_resolv_conf "$resolv_file" "$dns_server" \
+        || die "Could not write CaaS preflight resolver configuration"
+    caas_preflight_query_provider_lease "$subnet_id" "$api_id" "$attachment_uid" \
+        "$mac" "$lease_file" \
+        || die "AAP could not verify the CaaS preflight DHCP lease"
+    caas_preflight_assert_attachment_state "$api_id" "$subnet_id" "$mac" "$lease_file" \
+        || die "CaaS preflight NetworkAttachment state verification failed"
+
+    output="$(caas_preflight_client_exec "$container" "$resolv_file" \
+        getent ahostsv4 "$assisted_host")" \
+        || die "CaaS preflight could not resolve ${assisted_host} from the tenant network"
+    awk -v ip="$edge_address" '$1 == ip { found = 1 } END { exit !found }' <<<"$output" \
+        || die "CaaS preflight tenant DNS did not resolve ${assisted_host} to ${edge_address}"
+    other_host="oauth-openshift.${assisted_host#*.}"
+    output="$(caas_preflight_client_exec "$container" "$resolv_file" \
+        getent ahostsv4 "$other_host")" \
+        || die "CaaS preflight could not resolve the unrelated hub hostname ${other_host}"
+    awk -v ip="$FABRIC_HUB_ADDRESS" '$1 == ip { found = 1 } END { exit !found }' <<<"$output" \
+        || die "CaaS preflight tenant DNS did not leave ${other_host} on the hub fabric address"
+    body_file="${TEMP_DIR}/caas-preflight-health.body"
+    log_file="${CAAS_ASSISTED_EDGE_STATE_DIR}/caas-assisted-edge.log"
+    log_offset="$(stat -c '%s' "$log_file" 2>/dev/null || printf '0')"
+    rm -f "$body_file"
+    result="$(caas_preflight_client_exec "$container" "$resolv_file" \
+        curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        --cacert "$ca_file" -o "$body_file" -w '%{http_code} %{remote_ip}' \
+        "https://${assisted_host}/health")" \
+        || die "CaaS preflight HTTPS request to ${assisted_host} failed from the tenant network"
+    [[ "$result" == "200 ${edge_address}" ]] \
+        || die "CaaS preflight HTTPS response was not 200 from ${edge_address}: ${result}"
+    [[ ! -s "$body_file" ]] \
+        || die "CaaS preflight unexpected Assisted Service health response body"
+    if ! tail -c +"$((log_offset + 1))" "$log_file" 2>/dev/null \
+        | awk -v src="src=${external_ip}:" -v sni="sni=${assisted_host}" '
+          index($0, src) && index($0, sni) && index($0, "action=allow") { found = 1 }
+          END { exit !found }'; then
+        die "CaaS preflight edge proxy did not log source ${external_ip} for ${assisted_host}"
+    fi
+    if caas_preflight_client_exec "$container" "$resolv_file" \
+        timeout 5 openssl s_client -connect "${edge_address}:443" \
+        -servername "$other_host" -brief >/dev/null 2>&1; then
+        die "CaaS preflight edge proxy accepted an unrelated TLS hostname ${other_host}"
+    fi
+    if caas_preflight_client_exec "$container" "$resolv_file" \
+        curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 -k \
+        "https://${FABRIC_HUB_ADDRESS}/health" >/dev/null 2>&1; then
+        die "CaaS preflight tenant network can reach the hub fabric address directly"
+    fi
+    if caas_preflight_client_exec "$container" "$resolv_file" \
+        curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 -k \
+        "http://${ADMIN_NETNODE_ADDRESS}:${ADMIN_NETNODE_SSH_PORT}/" >/dev/null 2>&1; then
+        die "CaaS preflight tenant network can reach the administration network"
+    fi
+    local client_checks_file="${TEMP_DIR}/caas-preflight-checks.log"
+    printf 'proxy_source=%s edge=%s host=%s\n' "$external_ip" "$edge_address" "$assisted_host" \
+        >"$client_checks_file" || true
+    chmod 0600 "$client_checks_file"
+}
+
+caas_preflight_offboard_probe() {
+    local state_file="$1" api_id="$2" attachment_uid="$3" subnet_id="$4" mac="$5"
+    local vars_file result_file
+    vars_file="${TEMP_DIR}/caas-preflight-delete-vars.json"
+    result_file="${TEMP_DIR}/caas-preflight-delete-result.json"
+    caas_preflight_write_attachment_vars "$subnet_id" "$api_id" \
+        "$attachment_uid" "$mac" delete_network_attachment "$vars_file" \
+        || return 1
+    caas_preflight_run_aap_job delete_network_attachment "$vars_file" "$result_file" \
+        || return 1
+    caas_preflight_assert_attachment_absent "$api_id" || return 1
+}
+
+caas_preflight_assert_switch_port_restored() {
+    local switch_json vlan_id
+    vlan_id="$(bmaas_provisioning_vlan_id)" || return 1
+    switch_json="$(switch_admin_exec "${CONTAINERLAB_PREFIX}-leaf-1" \
+        bridge -j vlan show dev swp2)" || return 1
+    jq -e --argjson vlan "$vlan_id" '
+      length == 1
+      and .[0].ifname == "swp2"
+      and (.[0].vlans | length == 1)
+      and (.[0].vlans[0].vlan | tonumber) == $vlan
+      and (.[0].vlans[0].flags | index("PVID") != null)
+      and (.[0].vlans[0].flags | index("Egress Untagged") != null)' \
+        <<<"$switch_json" >/dev/null \
+        || { printf 'ERROR: CaaS preflight port leaf-1/swp2 did not return to provisioning VLAN\n' >&2; return 1; }
+}
+
+caas_preflight_cleanup_probe() {
+    local state_file="$1" container link api_id attachment_uid subnet_id mac failed=false
+    [[ -f "$state_file" ]] || return 0
+    container="$(caas_preflight_probe_state_value "$state_file" container 2>/dev/null || true)"
+    link="$(caas_preflight_probe_state_value "$state_file" link 2>/dev/null || true)"
+    api_id="$(caas_preflight_probe_state_value "$state_file" api_id 2>/dev/null || true)"
+    attachment_uid="$(caas_preflight_probe_state_value "$state_file" attachment_uid 2>/dev/null || true)"
+    subnet_id="$(caas_preflight_probe_state_value "$state_file" subnet_id 2>/dev/null || true)"
+    mac="$(caas_preflight_probe_state_value "$state_file" mac 2>/dev/null || true)"
+    if [[ -n "$container" ]] && docker inspect "$container" >/dev/null 2>&1; then
+        docker exec "$container" sh -c '
+          for proc in /proc/[0-9]*; do
+            [ -r "$proc/comm" ] || continue
+            if [ "$(cat "$proc/comm" 2>/dev/null || true)" = "udhcpc" ]; then
+              kill "${proc#/proc/}" 2>/dev/null || true
+            fi
+          done
+          ip address flush dev eth0 >/dev/null 2>&1 || true
+          ip route flush dev eth0 >/dev/null 2>&1 || true
+        ' >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$api_id" && -n "$attachment_uid" && -n "$subnet_id" && -n "$mac" ]]; then
+        if ! caas_preflight_offboard_probe "$state_file" "$api_id" \
+            "$attachment_uid" "$subnet_id" "$mac"; then
+            printf 'ERROR: CaaS preflight NetworkAttachment cleanup failed for %s\n' "$api_id" >&2
+            failed=true
+        fi
+    fi
+    if [[ -n "$subnet_id" ]]; then
+        if ! caas_preflight_assert_switch_port_restored; then
+            failed=true
+        fi
+    fi
+    if [[ -n "$container" ]] && docker inspect "$container" >/dev/null 2>&1; then
+        docker rm -f "$container" >/dev/null || failed=true
+    fi
+    if [[ -n "$link" ]] && sudo ip link show dev "$link" >/dev/null 2>&1; then
+        sudo ip link delete dev "$link" >/dev/null || failed=true
+    fi
+    [[ "$failed" == false ]]
+}
+
+caas_assisted_service_access_preflight() {
+    local state_file="${TEMP_DIR}/caas-preflight-probe.json"
+    local subnet_id vn_id assisted_host external_ip host_interface ca_file
+    local edge_address="$CAAS_ASSISTED_EDGE_LISTEN_ADDRESS"
+    local probe_rc=0 cleanup_rc=0
+    CAAS_PREFLIGHT_PROBE_STATE_FILE="$state_file"
+    rm -f "$state_file"
+    subnet_id="$(caas_preflight_default_subnet_id)" \
+        || { printf 'ERROR: could not resolve the tenant default Subnet for the CaaS preflight\n' >&2; return 1; }
+    caas_preflight_cleanup_tenant_api_bridge "$subnet_id" \
+        || { printf 'ERROR: could not clean up the previous CaaS teardown API bridge\n' >&2; return 1; }
+    vn_id="$(caas_preflight_virtual_network_id "$subnet_id")" \
+        || { printf 'ERROR: could not resolve the VirtualNetwork for the CaaS preflight\n' >&2; return 1; }
+    assisted_host="$(caas_preflight_assisted_service_host)" \
+        || { printf 'ERROR: could not resolve the hub Assisted Service Route\n' >&2; return 1; }
+    external_ip="$(caas_preflight_nat_gateway_external_ip "$vn_id")" \
+        || { printf 'ERROR: could not resolve the tenant NATGateway ExternalIP for the CaaS preflight\n' >&2; return 1; }
+    host_interface="$(caas_preflight_tenant_host_interface "$vn_id")" \
+        || { printf 'ERROR: could not resolve the tenant uplink interface for the CaaS preflight\n' >&2; return 1; }
+    ca_file="${TEMP_DIR}/caas-preflight-ingress-ca.pem"
+    caas_preflight_prepare_ingress_ca "$ca_file" \
+        || { printf 'ERROR: could not read the hub default ingress CA for the CaaS preflight\n' >&2; return 1; }
+    caas_preflight_assert_backend "$assisted_host" "$ca_file" "${TEMP_DIR}/caas-preflight-backend.body" \
+        || return 1
+    caas_preflight_ensure_hub_ipv4_forwarding \
+        || { printf 'ERROR: could not enable IPv4 forwarding on the hub node for the CaaS worker API path\n' >&2; return 1; }
+    caas_preflight_ensure_edge_proxy "$edge_address" "$external_ip" "$assisted_host" \
+        "$FABRIC_HUB_ADDRESS" 443 \
+        || { printf 'ERROR: could not start the CaaS Assisted Service edge proxy\n' >&2; return 1; }
+    caas_preflight_ensure_tenant_dns "$assisted_host" "$edge_address" "$host_interface" \
+        || { printf 'ERROR: could not configure the CaaS tenant resolver\n' >&2; return 1; }
+    if ! ( set -euo pipefail
+        caas_preflight_run_probe "$state_file" "$subnet_id" "$assisted_host" \
+            "$external_ip" "$host_interface" "$ca_file" "$edge_address"
+    ); then
+        probe_rc=1
+    fi
+    if [[ -f "$state_file" ]]; then
+        if ! caas_preflight_cleanup_probe "$state_file"; then
+            cleanup_rc=1
+        fi
+        if [[ "$cleanup_rc" == 0 ]]; then
+            rm -f "$state_file"
+            CAAS_PREFLIGHT_PROBE_STATE_FILE=""
+        fi
+    fi
+    if [[ "$probe_rc" != 0 || "$cleanup_rc" != 0 ]]; then
+        printf 'ERROR: CaaS Assisted Service tenant-path preflight failed before Cluster creation\n' >&2
+        return 1
+    fi
+    caas_preflight_ensure_tenant_dhcp_dns "$subnet_id" "$FABRIC_DNS_SERVER" \
+        || { printf 'ERROR: could not advertise the CaaS tenant resolver over DHCP\n' >&2; return 1; }
+    caas_preflight_write_edge_state "$edge_address" "$external_ip" "$assisted_host" \
+        "$host_interface" "$FABRIC_HUB_ADDRESS" 443 '[]' \
+        || { printf 'ERROR: could not record the CaaS edge preflight state\n' >&2; return 1; }
+    info "CaaS Assisted Service tenant-path preflight passed: NATGateway ${external_ip} -> edge ${edge_address} -> hub ${FABRIC_HUB_ADDRESS} for ${assisted_host}, DHCP probe detached on swp2."
 }
 
 assert_fabric_isolation() {
@@ -9022,6 +11530,7 @@ prepare_containerlab_switches
 configure_containerlab_fabric
 assert_provider_key_survived "trunk initialization"
 ensure_fabric_isolation
+bmaas_register_prepared_host
 prepare_containerlab_dhcp_supervisor
 prepare_aap_networking_instance_group
 wait_for_existing_provider_deletions \
@@ -9058,6 +11567,10 @@ ensure_osac_tenant
 "$CLI_BIN" --config "$CLI_CONFIG_DIR" --tenant "$OSAC_TENANT" tenant "$OSAC_TENANT"
 wait_for_tenant_default_networking
 assert_fabric_isolation
+if [[ "${VLAN_E2E_SUITE:-}" == caas && "$CLEANUP_MODE" != true ]]; then
+    caas_assisted_service_access_preflight \
+        || die "CaaS Assisted Service tenant-path preflight failed before Cluster creation"
+fi
 }
 
 # Prepare an existing lab for a standalone --cleanup run. This never boots the
@@ -9135,6 +11648,12 @@ vlan_infra_prepare_cleanup() {
 vlan_infra_on_exit_tail() {
     local status="$1" cleanup_status="$2"
     local stale_dir
+    if [[ -n "${CAAS_PREFLIGHT_PROBE_STATE_FILE:-}" && -f "$CAAS_PREFLIGHT_PROBE_STATE_FILE" ]]; then
+        if ! caas_preflight_cleanup_probe "$CAAS_PREFLIGHT_PROBE_STATE_FILE"; then
+            cleanup_status=1
+            PRESERVE_E2E_RECOVERY_ARTIFACTS=true
+        fi
+    fi
     if ! assert_legacy_provider_state_unchanged; then
         cleanup_status=1
         PRESERVE_E2E_RECOVERY_ARTIFACTS=true
