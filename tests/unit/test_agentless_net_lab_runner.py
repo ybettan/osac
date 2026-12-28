@@ -5920,7 +5920,8 @@ def test_hub_primary_static_config_precedes_tap_move_and_persists_domain(tmp_pat
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  "net-info test-infra-net-agentless-lab-mgmt") printf "Bridge: br-agentles\\n" ;;\n'
-            '  "domiflist hub-vm") printf " vnet304 network test-infra-net-agentless-lab-mgmt virtio 02:00:00:cd:d0:9c\\n" ;;\n'
+            '  "domiflist hub-vm") printf " vnet304 network test-infra-net-agentless-lab-mgmt virtio 02:00:00:cd:d0:9c\\n"; '
+            'awk \'BEGIN { for (i = 0; i < 20000; i++) print " filler" }\' ;;\n'
             '  "dumpxml --inactive hub-vm") cat "$DOMAIN_XML" ;;\n'
             '  define\\ *) cp "$2" "$DEFINED_XML" ;;\n'
             '  net-destroy*) printf \'virsh %s\\n\' "$*" >>"$CALLS" ;;\n'

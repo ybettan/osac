@@ -669,14 +669,14 @@ PY
 ensure_admin_hub_attachment() {
     local attached_bridge admin_dev
     attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
-        | awk -v mac="$ADMIN_HUB_MAC" '$5 == mac { print $3; exit }')"
+        | awk -v mac="$ADMIN_HUB_MAC" '$5 == mac && !found { print $3; found = 1 }')"
     if [[ -n "$attached_bridge" && "$attached_bridge" != "$ADMIN_BRIDGE" ]]; then
         die "Hub admin interface ${ADMIN_HUB_MAC} is already attached to ${attached_bridge}; expected ${ADMIN_BRIDGE}"
     fi
     if [[ -z "$attached_bridge" ]]; then
         local secondary_mac
         secondary_mac="$(virsh domiflist "$MGMT_VM_NAME" \
-            | awk -v net="$SECONDARY_LIBVIRT_NET" '$2 == "network" && $3 == net { print $5; exit }')"
+            | awk -v net="$SECONDARY_LIBVIRT_NET" '$2 == "network" && $3 == net && !found { print $5; found = 1 }')"
         if [[ -n "$secondary_mac" ]]; then
             info "Detaching the unused secondary NAT NIC ${secondary_mac} from the hub before attaching administration..."
             virsh detach-interface "$MGMT_VM_NAME" network --mac "$secondary_mac" \
@@ -860,7 +860,7 @@ ensure_hub_fabric_attachment() {
     local attached_bridge routes route_spec target
     local -a route_specs=()
     attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
-        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac { print $3; exit }')"
+        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac && !found { print $3; found = 1 }')"
     if [[ -n "$attached_bridge" && "$attached_bridge" != "$FABRIC_BRIDGE" ]]; then
         die "Hub fabric interface ${FABRIC_HUB_MAC} is already attached to ${attached_bridge}; expected ${FABRIC_BRIDGE}"
     fi
@@ -1043,7 +1043,7 @@ ensure_upstream_router_edge_and_isolation() {
     [[ "$net_info" == "${LAB_EDGE_SUBNET}"$'\t'"${LAB_EDGE_GATEWAY}"$'\t'"${LAB_EDGE_BRIDGE}" ]] \
         || die "Docker network ${LAB_EDGE_NETWORK} does not match the expected lab-edge configuration: ${net_info}"
     ipv4="$(docker exec "$CONTAINERLAB_UPSTREAM_ROUTER" ip -o -4 addr show 2>/dev/null \
-        | awk -v ip="$LAB_EDGE_ROUTER_ADDRESS" '$4 ~ ("^" ip "/") { print $2; exit }')"
+        | awk -v ip="$LAB_EDGE_ROUTER_ADDRESS" '$4 ~ ("^" ip "/") && !found { print $2; found = 1 }')"
     if [[ -z "$ipv4" ]]; then
         docker network connect --driver-opt "com.docker.network.endpoint.ifname=${LAB_EDGE_ROUTER_INTERFACE}" \
             --ip "$LAB_EDGE_ROUTER_ADDRESS" "$LAB_EDGE_NETWORK" \
@@ -1312,7 +1312,7 @@ ensure_hub_primary_on_fabric() {
     local primary_if primary_master primary_mac old_bridge xml_file
     old_bridge="$(virsh net-info "$MGMT_LIBVIRT_NET" 2>/dev/null | awk '/^Bridge:/{print $2}')"
     primary_mac="$(virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
-        | awk -v net="$MGMT_LIBVIRT_NET" '$2 == "network" && $3 == net { print tolower($5); exit }')"
+        | awk -v net="$MGMT_LIBVIRT_NET" '$2 == "network" && $3 == net && !found { print tolower($5); found = 1 }')"
     if [[ -z "$primary_mac" ]]; then
         primary_mac="$(virsh net-dumpxml "$MGMT_LIBVIRT_NET" 2>/dev/null | python3 -c '
 import sys, xml.etree.ElementTree as ET
@@ -1328,7 +1328,7 @@ if selected is not None:
     [[ -n "$primary_mac" ]] \
         || die "Could not resolve the hub primary NIC MAC from ${MGMT_LIBVIRT_NET}"
     primary_if="$(virsh domiflist "$MGMT_VM_NAME" 2>/dev/null \
-        | awk -v mac="$primary_mac" 'tolower($5) == mac { print $1; exit }')"
+        | awk -v mac="$primary_mac" 'tolower($5) == mac && !found { print $1; found = 1 }')"
     [[ -n "$primary_if" ]] \
         || die "Could not resolve the hub primary interface for ${primary_mac}"
     xml_file="$(mktemp "${TMPDIR:-/tmp}/osac-hub-domain.XXXXXX")"
@@ -5341,7 +5341,7 @@ PY
     [[ "$count" == 1 && "$owned" == *"-s ${address}/32"* && "$owned" == *"-j ACCEPT"* ]] \
         || die "NATGateway ${id} does not own exactly one address-scoped MASQUERADE bypass rule"
     first_hook="$(netnode iptables -w -t nat -S POSTROUTING \
-        | awk '$1 == "-A" && $2 == "POSTROUTING" {print; exit}')"
+        | awk '$1 == "-A" && $2 == "POSTROUTING" && !found {print; found = 1}')"
     [[ "$first_hook" == "-A POSTROUTING -j OSAC-SNAT-BYPASS" ]] \
         || die "NATGateway MASQUERADE bypass hook is not first in host POSTROUTING"
     forwarding_rules="$(netnode iptables -w -t filter -S FORWARD)"
@@ -8052,7 +8052,7 @@ ensure_bmaas_sushy_emulator() {
     local vmedia_tmp="${HOME}/sushy-vmedia-tmp-${MGMT_CLONE_NAME}"
     local bridge_address config_status
     bridge_address="$(ip -o -4 addr show dev "$FABRIC_BRIDGE" 2>/dev/null \
-        | awk -v target="${HUB_HOST_ADDRESS}/24" '$4 == target { print $4; exit }')"
+        | awk -v target="${HUB_HOST_ADDRESS}/24" '$4 == target && !found { print $4; found = 1 }')"
     [[ "$bridge_address" == "${HUB_HOST_ADDRESS}/24" ]] \
         || die "Host fabric bridge ${FABRIC_BRIDGE} does not carry the BMaaS BMC address ${HUB_HOST_ADDRESS}/24"
     config_status="$(bmaas_update_sushy_config "$config_file" "$HUB_HOST_ADDRESS" "$SUSHY_PORT")" \
@@ -10732,7 +10732,7 @@ assert_fabric_isolation() {
     [[ "$master" == "$FABRIC_BRIDGE" ]] \
         || die "Host link ${FABRIC_HUB_HOST_LINK} is not attached to ${FABRIC_BRIDGE}"
     attached_bridge="$(virsh domiflist "$MGMT_VM_NAME" \
-        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac { print $3; exit }')"
+        | awk -v mac="$FABRIC_HUB_MAC" '$5 == mac && !found { print $3; found = 1 }')"
     [[ "$attached_bridge" == "$FABRIC_BRIDGE" ]] \
         || die "Hub fabric NIC ${FABRIC_HUB_MAC} is not attached to ${FABRIC_BRIDGE}"
     switch_json="$(switch_admin_exec "$FABRIC_HUB_SWITCH" \
