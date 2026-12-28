@@ -2,6 +2,7 @@ import argparse
 import importlib.util
 import json
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +31,22 @@ class FakeController:
         self.revision = revision
         self.artifacts = artifacts
         self.requests: list[tuple[str, dict[str, Any] | None]] = []
+        self.retry_transient_endpoints: list[str] = []
 
     def list_named(self, endpoint: str, name: str) -> dict[str, Any]:
         assert endpoint == "/job_templates/"
         return {"id": 12, "name": name}
 
-    def request(self, endpoint: str, *, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def request(
+        self,
+        endpoint: str,
+        *,
+        body: dict[str, Any] | None = None,
+        retry_transient: bool = False,
+    ) -> dict[str, Any]:
         self.requests.append((endpoint, body))
+        if retry_transient:
+            self.retry_transient_endpoints.append(endpoint)
         if endpoint == "/job_templates/12/":
             return {"project": 23, "execution_environment": 34}
         if endpoint == "/projects/23/":
@@ -79,6 +89,8 @@ def test_launch_verifies_project_ee_and_returns_job_artifacts(monkeypatch: pytes
     assert result["project_revision"] == REVISION
     assert result["artifacts"]["osac_result"]["dhcp_lease"]["ip_address"] == "10.0.1.2"
     assert any(endpoint == "/job_templates/12/launch/" for endpoint, _ in controller.requests)
+    assert "/jobs/55/" in controller.retry_transient_endpoints
+    assert "/job_templates/12/launch/" not in controller.retry_transient_endpoints
 
 
 def test_launch_accepts_successful_move_job_without_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -111,12 +123,95 @@ def test_launch_rejects_failed_jobs_and_wrong_job_revision(
         aap_jobs.launch(args_for(tmp_path))
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.URLError("temporary outage"),
+        urllib.error.HTTPError("https://aap/jobs/55/", 503, "Service Unavailable", {}, None),
+    ],
+)
+def test_controller_retries_transient_get_requests(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    class SuccessfulResponse:
+        def __enter__(self) -> "SuccessfulResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b'{"status": "ok"}'
+
+    controller = object.__new__(aap_jobs.Controller)
+    controller.base = "https://aap/api/controller/v2"
+    controller.token = "token"
+    controller.context = None
+    attempts: list[str] = []
+    sleeps: list[float] = []
+
+    def urlopen(request: Any, *, context: Any, timeout: int) -> SuccessfulResponse:
+        attempts.append(request.full_url)
+        assert timeout == aap_jobs.REQUEST_TIMEOUT_SECONDS
+        if len(attempts) == 1:
+            raise failure
+        return SuccessfulResponse()
+
+    monkeypatch.setattr(aap_jobs.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(aap_jobs.time, "sleep", sleeps.append)
+
+    assert controller.request("/jobs/55/", retry_transient=True) == {"status": "ok"}
+    assert attempts == [
+        "https://aap/api/controller/v2/jobs/55/",
+        "https://aap/api/controller/v2/jobs/55/",
+    ]
+    assert sleeps == [aap_jobs.TRANSIENT_RETRY_DELAY_SECONDS]
+
+
+def test_controller_does_not_retry_non_retryable_or_client_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    controller = object.__new__(aap_jobs.Controller)
+    controller.base = "https://aap/api/controller/v2"
+    controller.token = "token"
+    controller.context = None
+    attempts: list[str] = []
+    sleeps: list[float] = []
+
+    def urlopen(request: Any, *, context: Any, timeout: int) -> Any:
+        attempts.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(aap_jobs.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(aap_jobs.time, "sleep", sleeps.append)
+
+    with pytest.raises(aap_jobs.AAPError, match="AAP Controller request failed"):
+        controller.request("/jobs/55/", retry_transient=True)
+    assert len(attempts) == 1
+    assert sleeps == []
+
+    attempts.clear()
+
+    def unavailable(request: Any, *, context: Any, timeout: int) -> Any:
+        attempts.append(request.full_url)
+        raise urllib.error.URLError("temporary")
+
+    monkeypatch.setattr(aap_jobs.urllib.request, "urlopen", unavailable)
+    with pytest.raises(aap_jobs.AAPError, match="AAP Controller request failed"):
+        controller.request("/job_templates/12/launch/", body={})
+    assert len(attempts) == 1
+    assert sleeps == []
+
+
 def test_launch_rejects_unsynchronized_project(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     controller = FakeController()
     original_request = controller.request
 
-    def request(endpoint: str, *, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        result = original_request(endpoint, body=body)
+    def request(
+        endpoint: str,
+        *,
+        body: dict[str, Any] | None = None,
+        retry_transient: bool = False,
+    ) -> dict[str, Any]:
+        result = original_request(endpoint, body=body, retry_transient=retry_transient)
         if endpoint == "/projects/23/":
             result["scm_revision"] = "b" * 40
         return result

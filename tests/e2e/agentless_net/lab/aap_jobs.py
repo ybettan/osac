@@ -17,6 +17,11 @@ import urllib.request
 from typing import Any
 
 
+REQUEST_TIMEOUT_SECONDS = 20
+TRANSIENT_RETRY_SECONDS = 60
+TRANSIENT_RETRY_DELAY_SECONDS = 2
+
+
 class AAPError(Exception):
     """An AAP launch or validation step failed."""
 
@@ -36,19 +41,38 @@ class Controller:
             raise AAPError("AAP CA bundle could not be loaded") from error
 
     def request(
-        self, endpoint: str, *, body: dict[str, Any] | None = None, method: str | None = None
+        self,
+        endpoint: str,
+        *,
+        body: dict[str, Any] | None = None,
+        method: str | None = None,
+        retry_transient: bool = False,
     ) -> dict[str, Any]:
         url = endpoint if endpoint.startswith("https://") else self.base + endpoint
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Authorization": f"Bearer {self.token}"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(request, context=self.context, timeout=20) as response:
-                payload = response.read()
-        except (urllib.error.URLError, TimeoutError) as error:
-            raise AAPError("AAP Controller request failed") from error
+        deadline = time.monotonic() + TRANSIENT_RETRY_SECONDS
+        warned = False
+        while True:
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(
+                    request, context=self.context, timeout=REQUEST_TIMEOUT_SECONDS
+                ) as response:
+                    payload = response.read()
+                break
+            except urllib.error.HTTPError as error:
+                if not retry_transient or error.code < 500 or time.monotonic() >= deadline:
+                    raise AAPError("AAP Controller request failed") from error
+            except (urllib.error.URLError, OSError) as error:
+                if not retry_transient or time.monotonic() >= deadline:
+                    raise AAPError("AAP Controller request failed") from error
+            if not warned:
+                print("AAP Controller request failed; retrying", file=sys.stderr)
+                warned = True
+            time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
         try:
             value = json.loads(payload) if payload else {}
         except json.JSONDecodeError as error:
@@ -61,7 +85,7 @@ class Controller:
         url = self.base + endpoint + "?page_size=200"
         matches: list[dict[str, Any]] = []
         while url:
-            result = self.request(url)
+            result = self.request(url, retry_transient=True)
             results = result.get("results", [])
             if not isinstance(results, list):
                 raise AAPError(f"AAP returned invalid results for {endpoint}")
@@ -93,13 +117,13 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
 
     controller = Controller()
     template_ref = controller.list_named("/job_templates/", args.job_template)
-    template = controller.request(f"/job_templates/{template_ref['id']}/")
+    template = controller.request(f"/job_templates/{template_ref['id']}/", retry_transient=True)
     project_id = template.get("project")
     ee_id = template.get("execution_environment")
     if not isinstance(project_id, int) or not isinstance(ee_id, int):
         raise AAPError(f"AAP job template {args.job_template} lacks a project or execution environment")
-    project = controller.request(f"/projects/{project_id}/")
-    environment = controller.request(f"/execution_environments/{ee_id}/")
+    project = controller.request(f"/projects/{project_id}/", retry_transient=True)
+    environment = controller.request(f"/execution_environments/{ee_id}/", retry_transient=True)
     if project.get("name") != args.project_name:
         raise AAPError(f"AAP job template {args.job_template} uses an unexpected project")
     if project.get("scm_revision") != args.project_revision:
@@ -119,7 +143,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
     terminal = {"successful", "failed", "error", "canceled"}
     job: dict[str, Any] = {}
     while time.monotonic() < deadline:
-        job = controller.request(f"/jobs/{job_id}/")
+        job = controller.request(f"/jobs/{job_id}/", retry_transient=True)
         if job.get("status") in terminal:
             break
         time.sleep(5)
@@ -128,7 +152,7 @@ def launch(args: argparse.Namespace) -> dict[str, Any]:
             controller.request(f"/jobs/{job_id}/cancel/", body={})
         cancel_deadline = time.monotonic() + 120
         while time.monotonic() < cancel_deadline:
-            job = controller.request(f"/jobs/{job_id}/")
+            job = controller.request(f"/jobs/{job_id}/", retry_transient=True)
             if job.get("status") in terminal:
                 break
             time.sleep(2)
