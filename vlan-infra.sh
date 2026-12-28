@@ -1212,6 +1212,34 @@ fi
         || die "The lab fabric DNS service does not resolve hub Routes to ${FABRIC_HUB_ADDRESS}"
 }
 
+ensure_hub_provisioning_heartbeat_path() {
+    local status
+    status="$(hub_node_exec sh -c '
+set -eu
+ip link show dev br-ex >/dev/null 2>&1 || {
+  echo "hub OVS bridge br-ex is missing" >&2
+  exit 1
+}
+current="$(sysctl -n net.ipv4.conf.br-ex.rp_filter 2>/dev/null || true)"
+changed=false
+if [ "$current" != 2 ]; then
+  sysctl -w net.ipv4.conf.br-ex.rp_filter=2 >/dev/null
+  changed=true
+fi
+value="$(sysctl -n net.ipv4.conf.br-ex.rp_filter)"
+[ "$value" = 2 ] || {
+  echo "hub br-ex rp_filter is ${value:-empty}, expected loose mode 2" >&2
+  exit 1
+}
+if [ "$changed" = true ]; then printf changed; else printf unchanged; fi
+')" || die "Could not configure loose reverse-path filtering on hub br-ex for provisioning heartbeats"
+    if [[ "$status" == changed ]]; then
+        info "Enabled loose reverse-path filtering on hub br-ex for provisioning heartbeats."
+    else
+        info "Reusing hub br-ex with loose reverse-path filtering for provisioning heartbeats."
+    fi
+}
+
 ensure_fabric_isolation() {
     resolve_fabric_network
     ensure_admin_host_isolation
@@ -1224,6 +1252,7 @@ ensure_fabric_isolation() {
     ensure_hub_host_api_entry
     ensure_hub_primary_on_fabric
     ensure_hub_fabric_attachment
+    ensure_hub_provisioning_heartbeat_path
     ensure_lab_metallb_fabric_endpoint
     ensure_fabric_provisioning_dns
     ensure_hub_fabric_dns

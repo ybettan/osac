@@ -5884,6 +5884,7 @@ def test_fabric_isolation_orders_admin_gateway_before_hub_primary_move() -> None
         "ensure_hub_host_api_entry",
         "ensure_hub_primary_on_fabric",
         "ensure_hub_fabric_attachment",
+        "ensure_hub_provisioning_heartbeat_path",
     ]
     positions = [block.index(call) for call in calls]
     assert positions == sorted(positions)
@@ -5995,6 +5996,64 @@ ensure_hub_primary_on_fabric
     secondary = next(i for i in interfaces
                      if i.find("mac").attrib["address"] == "52:54:00:fa:00:10")
     assert secondary.find("source").attrib == {"bridge": "br-osac-fabric"}
+
+
+def test_hub_provisioning_heartbeat_path_enables_loose_rp_filter(tmp_path):
+    helper = function_block(
+        "ensure_hub_provisioning_heartbeat_path",
+        "ensure_fabric_isolation",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    state = tmp_path / "rp_filter"
+    state.write_text("1\n")
+    ip = bin_dir / "ip"
+    ip.write_text(
+        "#!/bin/sh\n"
+        'printf "ip %s\\n" "$*" >>"$CALLS"\n'
+        'if [ "${MISSING:-0}" = 1 ]; then exit 1; fi\n'
+        'case "$*" in "link show dev br-ex") exit 0 ;; *) exit 1 ;; esac\n'
+    )
+    ip.chmod(0o755)
+    sysctl = bin_dir / "sysctl"
+    sysctl.write_text(
+        "#!/bin/sh\n"
+        'printf "sysctl %s\\n" "$*" >>"$CALLS"\n'
+        'case "$1 $2" in\n'
+        '  "-n net.ipv4.conf.br-ex.rp_filter") cat "$STATE" ;;\n'
+        '  "-w net.ipv4.conf.br-ex.rp_filter=2") printf "2\\n" >"$STATE" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    sysctl.chmod(0o755)
+    script = f"""
+set -euo pipefail
+die() {{ printf 'ERROR: %s\\n' "$*" >&2; exit 1; }}
+info() {{ printf '%s\\n' "$*"; }}
+hub_node_exec() {{ "$@"; }}
+{helper}
+ensure_hub_provisioning_heartbeat_path
+ensure_hub_provisioning_heartbeat_path
+"""
+    result = run_bash(
+        tmp_path,
+        script,
+        {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "STATE": str(state),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert state.read_text().strip() == "2"
+    assert result.stdout.splitlines() == [
+        "Enabled loose reverse-path filtering on hub br-ex for provisioning heartbeats.",
+        "Reusing hub br-ex with loose reverse-path filtering for provisioning heartbeats.",
+    ]
+    assert calls.read_text().splitlines().count(
+        "sysctl -w net.ipv4.conf.br-ex.rp_filter=2"
+    ) == 1
 
 
 def test_netnode_package_retry_temporarily_routes_through_docker_bridge() -> None:
